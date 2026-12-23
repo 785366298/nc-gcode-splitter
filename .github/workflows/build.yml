@@ -34,19 +34,20 @@ jobs:
         run: |
           cd src
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../G代码分割工具.exe .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H windowsgui" -o ../nc-gcode-splitter.exe .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: G代码分割工具
-          path: G代码分割工具.exe
+          name: nc-gcode-splitter
+          path: nc-gcode-splitter.exe
 
       - name: 发布 Release（打 v* 标签时）
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" G代码分割工具.exe \
+          gh release delete-asset "${{ github.ref_name }}" G.exe --yes 2>/dev/null || true
+          gh release create "${{ github.ref_name }}" nc-gcode-splitter.exe \
             --title "G代码分割工具 ${{ github.ref_name }}" \
             --notes "Windows 64 位单文件 exe，免安装双击即用。用法见 README。" \
-            || gh release upload "${{ github.ref_name }}" G代码分割工具.exe --clobber
+            || gh release upload "${{ github.ref_name }}" nc-gcode-splitter.exe --clobber

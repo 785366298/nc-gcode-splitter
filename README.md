@@ -29,7 +29,7 @@ Windows 单文件 exe，免安装、不用装运行库，双击就能用。
 
 ## 下载 exe
 
-到本仓库的 Releases 页面下载 `G代码分割工具.exe`（Windows 64 位）。
+到本仓库的 Releases 页面下载 `nc-gcode-splitter.exe`（下载后可改名为 G代码分割工具.exe）（Windows 64 位）。
 
 ## 从源码编译
 
