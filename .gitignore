@@ -1,0 +1,5 @@
+*.exe
+*.syso
+app.ico
+tests/work/
+__pycache__/
