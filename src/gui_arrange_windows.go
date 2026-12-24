@@ -33,6 +33,8 @@ var (
 	procMoveWindow           = user32.NewProc("MoveWindow")
 	procSetLayeredWindowAttr = user32.NewProc("SetLayeredWindowAttributes")
 	procGetKeyState          = user32.NewProc("GetKeyState")
+	procSetCapture           = user32.NewProc("SetCapture")
+	procReleaseCapture       = user32.NewProc("ReleaseCapture")
 )
 
 const (
@@ -115,6 +117,11 @@ var (
 	dragIndex     int
 	dragIndexes   []int // 正在拖的一组条目下标
 	pendingGroup  []int // 按下时已选中的整组（防列表框按下瞬间把多选收成单选）
+	boxSelecting  bool  // 正在自接管框选（Ctrl+拖动或空白处拖动）
+	boxMoved      bool
+	boxSide       int
+	boxAnchor     int
+	boxBaseSel    []int
 	dragStart     point
 	dragTargetOK  bool
 	dragSnapshot  [2][]SegmentItem
@@ -810,6 +817,29 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		x := int(int16(lParam & 0xFFFF))
 		y := int(int16((lParam >> 16) & 0xFFFF))
 		idx := itemIndexAt(side, x, y)
+		// Ctrl+按下 或 空白处按下：自接管框选（系统框选从下往上会漏起始段）
+		ctrlAtDown, _, _ := procGetKeyState.Call(0x11)
+		if !arrangeSaving && len(arrangeItems[side]) > 0 && (ctrlAtDown&0x8000 != 0 || idx < 0) {
+			anchor := idx
+			if anchor < 0 {
+				anchor = nearestIndexAt(side, y)
+			}
+			if anchor >= 0 {
+				boxSelecting = true
+				boxMoved = false
+				boxSide = side
+				boxAnchor = anchor
+				if ctrlAtDown&0x8000 != 0 {
+					boxBaseSel = selectedIndexes(side)
+				} else {
+					boxBaseSel = nil
+				}
+				dragStart = cursorPos()
+				procSetCapture.Call(hwnd)
+				clearOtherSelection(side)
+				return 0
+			}
+		}
 		// 按下前先记下已选中的整组：列表框默认处理会在按下瞬间把多选收成单选，
 		// 不记下来框选完就拖不过去（v1.3.5 的 bug）
 		preSel := selectedIndexes(side)
@@ -841,6 +871,18 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		updateFooter(side)
 		return r
 	case wmMouseMove:
+		if boxSelecting {
+			pt := cursorPos()
+			dx := int(pt.x - dragStart.x)
+			dy := int(pt.y - dragStart.y)
+			if dx*dx+dy*dy >= sc(4)*sc(4) {
+				boxMoved = true
+			}
+			if boxMoved {
+				applyBoxSelection(pt)
+			}
+			return 0
+		}
 		if dragPotential {
 			pt := cursorPos()
 			if !dragging {
@@ -881,6 +923,31 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			return 0
 		}
 	case wmLButtonUp:
+		if boxSelecting {
+			boxSelecting = false
+			procReleaseCapture.Call()
+			if !boxMoved {
+				// 没拖动 = Ctrl+点选切换这一段
+				sel := map[int]bool{}
+				for _, i := range boxBaseSel {
+					sel[i] = true
+				}
+				if sel[boxAnchor] {
+					delete(sel, boxAnchor)
+				} else {
+					sel[boxAnchor] = true
+				}
+				for i := range arrangeItems[boxSide] {
+					v := uintptr(0)
+					if sel[i] {
+						v = 1
+					}
+					sendMsg(sideListHwnd(boxSide), lbSetSel, v, uintptr(i))
+				}
+			}
+			updateFooter(boxSide)
+			return 0
+		}
 		if dragging {
 			ok := dragTargetOK
 			finishDrag()
@@ -945,6 +1012,54 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 	}
 	r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
 	return r
+}
+
+// nearestIndexAt 空白处按下时找最近的条目下标作框选锚点。
+func nearestIndexAt(side, clientY int) int {
+	n := len(arrangeItems[side])
+	if n == 0 {
+		return -1
+	}
+	for i := 0; i < n; i++ {
+		var ir rect
+		if sendMsg(sideListHwnd(side), lbGetItemRect, uintptr(i), uintptr(unsafe.Pointer(&ir))) == ^uintptr(0) {
+			continue
+		}
+		if clientY < int(ir.bottom) {
+			return i
+		}
+	}
+	return n - 1
+}
+
+// applyBoxSelection 锚点到当前鼠标位置整段选中（含锚点，上下方向都不漏），
+// Ctrl 框选与原有选中合并。
+func applyBoxSelection(pt point) {
+	var rc rect
+	procGetWindowRect.Call(sideListHwnd(boxSide), uintptr(unsafe.Pointer(&rc)))
+	cur := nearestIndexAt(boxSide, int(pt.y-rc.top))
+	if cur < 0 {
+		return
+	}
+	lo, hi := boxAnchor, cur
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	sel := map[int]bool{}
+	for _, i := range boxBaseSel {
+		sel[i] = true
+	}
+	for i := lo; i <= hi; i++ {
+		sel[i] = true
+	}
+	for i := range arrangeItems[boxSide] {
+		v := uintptr(0)
+		if sel[i] {
+			v = 1
+		}
+		sendMsg(sideListHwnd(boxSide), lbSetSel, v, uintptr(i))
+	}
+	updateFooter(boxSide)
 }
 
 func cursorPos() point {
