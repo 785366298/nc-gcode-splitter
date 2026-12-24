@@ -318,7 +318,7 @@ func runGUI() {
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.2.0")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.2.1")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)

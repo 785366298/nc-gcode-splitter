@@ -59,6 +59,10 @@ const (
 	idArrSave
 	idArrSaveAs
 	idArrStatus
+	idArrMoveUp
+	idArrMoveDown
+	idArrToLeft
+	idArrToRight
 )
 
 type point struct{ x, y int32 }
@@ -157,8 +161,8 @@ func buildArrangeControls() {
 	arrControl("STATIC", "右列表", wsChild|wsVisible, 0, 504, 80, 460, 20, idArrRightLabel, font)
 
 	listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH)
-	left := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 16, 104, 460, 416, idArrLeftList, font)
-	right := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 504, 104, 460, 416, idArrRightList, font)
+	left := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 16, 104, 460, 384, idArrLeftList, font)
+	right := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 504, 104, 460, 384, idArrRightList, font)
 	for _, lb := range []uintptr{left, right} {
 		procDragAcceptFiles.Call(lb, 1)
 		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), // GWLP_WNDPROC = -4
@@ -166,10 +170,15 @@ func buildArrangeControls() {
 		oldListProc[lb] = old
 	}
 
-	arrControl("BUTTON", "添加文件到左列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 528, 170, 30, idArrAddLeft, font)
-	arrControl("BUTTON", "添加文件到右列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 504, 528, 170, 30, idArrAddRight, font)
-	arrControl("BUTTON", "清空两边", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 684, 528, 130, 30, idArrClear, font)
-	arrControl("BUTTON", "删除选中条目", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 824, 528, 140, 30, idArrDelete, font)
+	arrControl("BUTTON", "添加文件到左列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 496, 170, 30, idArrAddLeft, font)
+	arrControl("BUTTON", "添加文件到右列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 504, 496, 170, 30, idArrAddRight, font)
+	arrControl("BUTTON", "清空两边", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 684, 496, 130, 30, idArrClear, font)
+	arrControl("BUTTON", "删除选中条目", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 824, 496, 140, 30, idArrDelete, font)
+	// 选中条目后点按钮也能挪（拖动之外的保险操作）
+	arrControl("BUTTON", "上移", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 534, 110, 30, idArrMoveUp, font)
+	arrControl("BUTTON", "下移", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 134, 534, 110, 30, idArrMoveDown, font)
+	arrControl("BUTTON", "移到左列表", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 252, 534, 140, 30, idArrToLeft, font)
+	arrControl("BUTTON", "移到右列表", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 400, 534, 140, 30, idArrToRight, font)
 
 	arrControl("BUTTON", "保存", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, 16, 576, 180, 40, idArrSave, font)
 	arrControl("BUTTON", "另存为…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 208, 576, 180, 40, idArrSaveAs, font)
@@ -289,6 +298,14 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 			}
 		case idArrDelete:
 			deleteSelected()
+		case idArrMoveUp:
+			moveSelectedByButton(-1, -1)
+		case idArrMoveDown:
+			moveSelectedByButton(1, -1)
+		case idArrToLeft:
+			moveSelectedByButton(0, 0)
+		case idArrToRight:
+			moveSelectedByButton(0, 1)
 		case idArrClear:
 			if len(arrangeItems[0])+len(arrangeItems[1]) == 0 {
 				return 0
@@ -348,6 +365,38 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 	return r
 }
 
+// moveSelectedByButton 按钮挪条目：delta=-1 上移/+1 下移；toSide=0/1 移到对侧末尾。
+func moveSelectedByButton(delta, toSide int) {
+	for side := 0; side < 2; side++ {
+		sel := int(int32(sendMsg(sideListHwnd(side), lbGetCurSel, 0, 0)))
+		if sel < 0 || sel >= len(arrangeItems[side]) {
+			continue
+		}
+		if toSide >= 0 {
+			if toSide == side {
+				arrStatus("条目已经在这一侧了。")
+				return
+			}
+			left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, toSide, len(arrangeItems[toSide]))
+			arrangeItems[0], arrangeItems[1] = left, right
+			refreshArrange(toSide, len(arrangeItems[toSide])-1)
+			arrStatus("已移到另一侧列表末尾。")
+			return
+		}
+		target := sel + delta
+		if target < 0 || target >= len(arrangeItems[side]) {
+			arrStatus("已经到头了，挪不动。")
+			return
+		}
+		left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, side, target)
+		arrangeItems[0], arrangeItems[1] = left, right
+		refreshArrange(side, target)
+		arrStatus("已移动条目位置。")
+		return
+	}
+	arrangeMsg("先在左或右列表里点选一个条目，再点移动按钮。", "还差一步", mbOK|mbIconWarning)
+}
+
 func deleteSelected() {
 	for side := 0; side < 2; side++ {
 		sel := int(int32(sendMsg(sideListHwnd(side), lbGetCurSel, 0, 0)))
@@ -401,14 +450,14 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 					break
 				}
 				dragging = true
-				procSetCapture.Call(hwnd)
+				// 注意：列表框在按下时已被系统捕获鼠标，后续移动/松开消息都会发到这里。
+				// 不要再 SetCapture 抢一次——那会触发 WM_CAPTURECHANGED 把拖动误取消（v1.2.0 的 bug）。
 			}
 			updateDragTarget(pt)
 			return 0
 		}
 	case wmLButtonUp:
 		if dragging {
-			procReleaseCapture.Call()
 			finishDrag()
 			dragPotential = false
 			dragging = false
@@ -416,8 +465,11 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		}
 		dragPotential = false
 	case wmCaptureChanged:
-		dragPotential = false
-		dragging = false
+		// lParam 是新获得捕获的窗口；还是自己就别取消拖动
+		if lParam != hwnd {
+			dragPotential = false
+			dragging = false
+		}
 	}
 	r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
 	return r
