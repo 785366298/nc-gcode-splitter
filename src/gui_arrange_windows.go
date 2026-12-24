@@ -864,7 +864,19 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		}
 	case wmLButtonUp:
 		if dragging {
+			ok := dragTargetOK
 			finishDrag()
+			// 必须把「松开鼠标」还给列表框处理，否则它内部的框选状态不结束，
+			// 之后鼠标上下划还会继续改选中（v1.3.2 的 bug）。
+			procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
+			// 默认处理可能把多选收成单选，恢复移动后的整组选中
+			if ok {
+				refreshArrangeMulti(dragSide, dragIndexes)
+			} else {
+				refreshArrange(-1, -1)
+			}
+			updateFooter(0)
+			updateFooter(1)
 			return 0
 		}
 		dragPotential = false
@@ -1026,6 +1038,10 @@ func finishDrag() {
 }
 
 func cancelDrag() {
+	// 通知列表框取消内部框选/捕获状态，避免之后鼠标移动还改选中
+	for side := 0; side < 2; side++ {
+		sendMsg(sideListHwnd(side), 0x001F, 0, 0) // WM_CANCELMODE
+	}
 	endDragCommon()
 	arrangeItems = dragSnapshot
 	refreshArrange(-1, -1)
