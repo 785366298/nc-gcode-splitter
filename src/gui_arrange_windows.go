@@ -40,6 +40,7 @@ var (
 const (
 	wmLButtonDown    = 0x0201
 	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
 	wmMouseMove      = 0x0200
 	wmCaptureChanged = 0x0215
 	wmTimer          = 0x0113
@@ -277,7 +278,7 @@ func buildArrangeControls() {
 
 	// 底部状态栏
 	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 660, 20, idBottomStatus, fontHint)
-	scHint := arrControl("STATIC", "Ctrl+拖动 框选 · Ctrl+Z 撤销 · Delete 删除 · 拖拽 排序/跨栏 · Esc 取消",
+	scHint := arrControl("STATIC", "双击 查看代码 · Ctrl+拖动 框选 · Ctrl+Z 撤销 · Delete 删除 · 拖拽 排序/跨栏",
 		wsChild|wsVisible|ssRight, 0, 700, 712, 464, 20, 0, fontHint)
 	hintHwnds[scHint] = true
 }
@@ -812,6 +813,23 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 	switch msg {
 	case wmDropFiles:
 		addFilesToSide(side, droppedFiles(wParam))
+		return 0
+	case wmLButtonDblClk:
+		// 双击条目 = 查看代码
+		x := int(int16(lParam & 0xFFFF))
+		y := int(int16((lParam >> 16) & 0xFFFF))
+		if idx := itemIndexAt(side, x, y); idx >= 0 && idx < len(arrangeItems[side]) {
+			clearOtherSelection(side)
+			for i := range arrangeItems[side] {
+				v := uintptr(0)
+				if i == idx {
+					v = 1
+				}
+				sendMsg(sideListHwnd(side), lbSetSel, v, uintptr(i))
+			}
+			updateFooter(side)
+			viewCode(side)
+		}
 		return 0
 	case wmLButtonDown:
 		x := int(int16(lParam & 0xFFFF))
