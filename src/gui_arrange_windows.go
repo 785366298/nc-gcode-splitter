@@ -223,21 +223,18 @@ func buildArrangeControls() {
 
 	for side := 0; side < 2; side++ {
 		x := 16
-		moveText := "右移 →"
 		if side == 1 {
 			x = 664
-			moveText = "← 左移"
 		}
 		arrControl("STATIC", "", wsChild|wsVisible, 0, x, 68, 300, 20, ctrlID(side, kindTitle), font)
 		st := arrControl("STATIC", "", wsChild|wsVisible|ssRight, 0, x+300, 68, 200, 20, ctrlID(side, kindPanelStatus), fontHint)
 		hintHwnds[st] = true
 		// 工具栏
-		arrControl("BUTTON", "添加 NC", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x, 94, 76, 30, ctrlID(side, kindAdd), font)
-		arrControl("BUTTON", moveText, wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+84, 94, 64, 30, ctrlID(side, kindMoveOther), font)
-		arrControl("BUTTON", "删除", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+156, 94, 64, 30, ctrlID(side, kindDelete), font)
-		arrControl("BUTTON", "清空", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+228, 94, 64, 30, ctrlID(side, kindClear), font)
-		arrControl("BUTTON", "刀号升序", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+300, 94, 84, 30, ctrlID(side, kindSort), font)
-		arrControl("BUTTON", "查看代码", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+392, 94, 108, 30, ctrlID(side, kindCode), font)
+		arrControl("BUTTON", "添加 NC", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x, 94, 96, 32, ctrlID(side, kindAdd), font)
+		arrControl("BUTTON", "删除", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+104, 94, 80, 32, ctrlID(side, kindDelete), font)
+		arrControl("BUTTON", "清空", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+192, 94, 80, 32, ctrlID(side, kindClear), font)
+		arrControl("BUTTON", "刀号升序", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+280, 94, 104, 32, ctrlID(side, kindSort), font)
+		arrControl("BUTTON", "查看代码", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+392, 94, 108, 32, ctrlID(side, kindCode), font)
 		// 列表
 		listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH | lbsExtendedSel)
 		lb := arrControl("LISTBOX", "", listStyle, wsExClientEdge, x, 132, 500, 520, ctrlID(side, kindList), font)
@@ -260,14 +257,12 @@ func buildArrangeControls() {
 		text string
 	}{
 		{idMidSelRight, "选中右移 →"},
-		{idMidAllRight, "全部右移 →"},
-		{idMidSwap, "两栏互换"},
 		{idMidSelLeft, "← 选中左移"},
-		{idMidAllLeft, "← 全部左移"},
+		{idMidSwap, "两栏互换"},
 		{idMidUndo, "撤销 (Ctrl+Z)"},
 	}
 	for i, b := range midBtns {
-		arrControl("BUTTON", b.text, wsChild|wsVisible|wsTabStop|bsPushButton, 0, midX, 208+i*46, 124, 36, b.id, font)
+		arrControl("BUTTON", b.text, wsChild|wsVisible|wsTabStop|bsPushButton, 0, midX, 208+i*54, 124, 40, b.id, font)
 	}
 	dropHint := arrControl("STATIC", "拖入 .nc\r\n自动分段\r\n拖动排序", wsChild|wsVisible|ssCenter|wsBorder, 0, midX, 500, 124, 76, 0, fontHint)
 	hintHwnds[dropHint] = true
