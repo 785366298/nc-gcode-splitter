@@ -42,6 +42,7 @@ const (
 	wmCaptureChanged = 0x0215
 	wmTimer          = 0x0113
 	wmKeyDown        = 0x0100
+	wmKeyUp          = 0x0101
 	lbAddString      = 0x0180
 	lbResetContent   = 0x0184
 	lbSetCurSel      = 0x0186
@@ -272,7 +273,7 @@ func buildArrangeControls() {
 	hintHwnds[dropHint] = true
 
 	// 底部状态栏
-	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 800, 20, idBottomStatus, fontHint)
+	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 660, 20, idBottomStatus, fontHint)
 	scHint := arrControl("STATIC", "Ctrl+Z 撤销 · Delete 删除选中 · 拖拽 排序/跨栏移动 · Esc 取消拖动",
 		wsChild|wsVisible|ssRight, 0, 700, 712, 464, 20, 0, fontHint)
 	hintHwnds[scHint] = true
@@ -364,6 +365,15 @@ func bottomTotals() string {
 	}
 	return fmt.Sprintf("来自 %d 个 NC 文件 · 共 %d 个刀具段 · %d 行代码",
 		len(sources), len(arrangeItems[0])+len(arrangeItems[1]), totalLines)
+}
+
+// clearOtherSelection 选中一栏时清掉另一栏的选中，避免两栏同时选中搞混。
+func clearOtherSelection(side int) {
+	other := 1 - side
+	for i := range arrangeItems[other] {
+		sendMsg(sideListHwnd(other), lbSetSel, 0, uintptr(i))
+	}
+	updateFooter(other)
 }
 
 func updateFooter(side int) {
@@ -569,10 +579,12 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 	case wmCtlColorStatic:
 		if hintHwnds[lParam] {
 			procSetTextColor.Call(wParam, 0x00707070)
-			procSetBkMode.Call(wParam, 1)
-			brush, _, _ := procGetSysColorBrush.Call(5)
-			return brush
+		} else {
+			procSetTextColor.Call(wParam, 0x00000000)
 		}
+		procSetBkMode.Call(wParam, 1)               // TRANSPARENT
+		brush, _, _ := procGetSysColorBrush.Call(5) // COLOR_WINDOW
+		return brush
 	case wmClose:
 		if arrangeSaving {
 			arrangeMsg("正在保存，请等保存完成再关窗口。", "请稍等", mbOK|mbIconWarning)
@@ -803,6 +815,7 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		y := int(int16((lParam >> 16) & 0xFFFF))
 		idx := itemIndexAt(side, x, y)
 		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
+		clearOtherSelection(side)
 		updateFooter(side)
 		if idx >= 0 && idx < len(arrangeItems[side]) && !arrangeSaving {
 			dragPotential = true
@@ -855,6 +868,10 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			return 0
 		}
 		dragPotential = false
+		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
+		clearOtherSelection(side)
+		updateFooter(side)
+		return r
 	case wmKeyDown:
 		ctrl, _, _ := procGetKeyState.Call(0x11) // VK_CONTROL
 		switch {
@@ -874,6 +891,11 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			deleteSelected(side)
 			return 0
 		}
+	case wmKeyUp:
+		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
+		clearOtherSelection(side)
+		updateFooter(side)
+		return r
 	case wmTimer:
 		if dragging {
 			pt := cursorPos()
