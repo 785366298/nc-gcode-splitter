@@ -120,3 +120,19 @@ func TestParseNoToolChange(t *testing.T) {
 		t.Fatal("无换刀行应报错")
 	}
 }
+
+func TestMoveItemsGroup(t *testing.T) {
+	mk := func(label string) SegmentItem { return SegmentItem{Label: label} }
+	left := []SegmentItem{mk("T01"), mk("T02"), mk("T03"), mk("T04"), mk("T05")}
+	right := []SegmentItem{mk("T06")}
+	// 把左的 T02、T04（下标1、3）整组移到右列表最前面
+	l, r, start := MoveItems(left, right, 0, []int{3, 1, 1}, 1, 0)
+	if start != 0 || len(l) != 3 || len(r) != 3 || r[0].Label != "T02" || r[1].Label != "T04" || r[2].Label != "T06" {
+		t.Fatalf("跨栏组移动不对 l=%v r=%v start=%d", l, r, start)
+	}
+	// 同侧：把 T01、T02 移到最后（插入位置5）
+	l2, _, start2 := MoveItems(left, nil, 0, []int{0, 1}, 0, 5)
+	if start2 != 3 || l2[0].Label != "T03" || l2[3].Label != "T01" || l2[4].Label != "T02" {
+		t.Fatalf("同侧组移动不对 l=%v start=%d", l2, start2)
+	}
+}

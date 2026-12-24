@@ -260,3 +260,67 @@ func SaveAsPaths(chosen string, left, right []SegmentItem) (leftPath, rightPath 
 	}
 	return "", chosen
 }
+
+// MoveItems 把一组条目（下标可乱序、重复，内部去重排序）整体移到目标位置，
+// 组内相对顺序保持不变。toIndex 是插入位置（按移除前的目标列表算，0..len）。
+// 返回新左右列表和这组条目移动后的起始下标（-1 表示没移动）。
+func MoveItems(left, right []SegmentItem, fromSide int, indexes []int, toSide, toIndex int) ([]SegmentItem, []SegmentItem, int) {
+	sides := [2][]SegmentItem{left, right}
+	if fromSide < 0 || fromSide > 1 || toSide < 0 || toSide > 1 || len(indexes) == 0 {
+		return left, right, -1
+	}
+	seen := map[int]bool{}
+	var idx []int
+	for _, i := range indexes {
+		if i >= 0 && i < len(sides[fromSide]) && !seen[i] {
+			seen[i] = true
+			idx = append(idx, i)
+		}
+	}
+	if len(idx) == 0 {
+		return left, right, -1
+	}
+	sortInts(idx)
+	var group []SegmentItem
+	var rest []SegmentItem
+	for i, it := range sides[fromSide] {
+		if seen[i] {
+			group = append(group, it)
+		} else {
+			rest = append(rest, it)
+		}
+	}
+	// 同侧移动时，插入位置要扣掉组内在插入点之前的条目数
+	adj := toIndex
+	if toSide == fromSide {
+		before := 0
+		for _, i := range idx {
+			if i < toIndex {
+				before++
+			}
+		}
+		adj = toIndex - before
+	}
+	sides[fromSide] = rest
+	dst := sides[toSide]
+	if adj < 0 {
+		adj = 0
+	}
+	if adj > len(dst) {
+		adj = len(dst)
+	}
+	merged := make([]SegmentItem, 0, len(dst)+len(group))
+	merged = append(merged, dst[:adj]...)
+	merged = append(merged, group...)
+	merged = append(merged, dst[adj:]...)
+	sides[toSide] = merged
+	return sides[0], sides[1], adj
+}
+
+func sortInts(a []int) {
+	for i := 1; i < len(a); i++ {
+		for j := i; j > 0 && a[j] < a[j-1]; j-- {
+			a[j], a[j-1] = a[j-1], a[j]
+		}
+	}
+}

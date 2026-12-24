@@ -53,6 +53,10 @@ const (
 	lbsNotify        = 0x0001
 	lbsHasStrings    = 0x0040
 	lbsNoIntegralH   = 0x0100
+	lbsExtendedSel   = 0x0800
+	lbGetSelCount    = 0x0190
+	lbGetSelItems    = 0x0191
+	lbSetSel         = 0x0185
 	wmArrangeDone    = wmApp + 10
 	wsCaption        = 0x00C00000
 	wsSysMenu        = 0x00080000
@@ -75,6 +79,7 @@ const (
 	kindFooter
 	kindSave
 	kindSaveAs
+	kindSelectAll
 )
 
 const (
@@ -107,6 +112,7 @@ var (
 	dragging      bool
 	dragSide      int
 	dragIndex     int
+	dragIndexes   []int // 正在拖的一组条目下标
 	dragStart     point
 	dragTargetOK  bool
 	dragSnapshot  [2][]SegmentItem
@@ -232,13 +238,14 @@ func buildArrangeControls() {
 		arrControl("BUTTON", "刀号升序", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+300, 94, 84, 30, ctrlID(side, kindSort), font)
 		arrControl("BUTTON", "查看代码", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+392, 94, 108, 30, ctrlID(side, kindCode), font)
 		// 列表
-		listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH)
+		listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH | lbsExtendedSel)
 		lb := arrControl("LISTBOX", "", listStyle, wsExClientEdge, x, 132, 500, 520, ctrlID(side, kindList), font)
 		procDragAcceptFiles.Call(lb, 1)
 		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), syscall.NewCallback(listBoxProc))
 		oldListProc[lb] = old
 		// 栏脚：选中信息 + 保存/另存为
-		arrControl("STATIC", "未选择刀具段", wsChild|wsVisible, 0, x, 668, 290, 20, ctrlID(side, kindFooter), fontHint)
+		arrControl("STATIC", "未选择刀具段", wsChild|wsVisible, 0, x, 668, 180, 20, ctrlID(side, kindFooter), fontHint)
+		arrControl("BUTTON", "全选/取消", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+186, 660, 104, 36, ctrlID(side, kindSelectAll), font)
 		arrControl("BUTTON", "保存", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+298, 660, 96, 36, ctrlID(side, kindSave), font)
 		arrControl("BUTTON", "另存为", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, x+402, 660, 98, 36, ctrlID(side, kindSaveAs), font)
 	}
@@ -288,6 +295,14 @@ func rowText(i int, it SegmentItem) string {
 }
 
 func refreshArrange(selSide, selIndex int) {
+	if selIndex >= 0 {
+		refreshArrangeMulti(selSide, []int{selIndex})
+	} else {
+		refreshArrangeMulti(selSide, nil)
+	}
+}
+
+func refreshArrangeMulti(selSide int, selIndexes []int) {
 	totalLines := 0
 	sources := map[string]bool{}
 	for side := 0; side < 2; side++ {
@@ -321,8 +336,12 @@ func refreshArrange(selSide, selIndex int) {
 			if top > 0 {
 				sendMsg(lb, lbSetTopIndex, uintptr(top), 0)
 			}
-			if selSide == side && selIndex >= 0 && selIndex < len(items) {
-				sendMsg(lb, lbSetCurSel, uintptr(selIndex), 0)
+			if selSide == side {
+				for _, si := range selIndexes {
+					if si >= 0 && si < len(items) {
+						sendMsg(lb, lbSetSel, 1, uintptr(si))
+					}
+				}
 			}
 		}
 		has := len(items) > 0 && !arrangeSaving
@@ -352,17 +371,53 @@ func updateFooter(side int) {
 	if h == 0 {
 		return
 	}
-	sel := selectedIndex(side)
-	if sel < 0 {
+	idxs := selectedIndexes(side)
+	if len(idxs) == 0 {
 		setText(h, "未选择刀具段")
 		return
 	}
+	if len(idxs) > 1 {
+		setText(h, fmt.Sprintf("已选 %d 段", len(idxs)))
+		return
+	}
+	sel := idxs[0]
 	it := arrangeItems[side][sel]
 	desc := it.Label
 	if it.Name != "" {
 		desc += " " + it.Name
 	}
 	setText(h, fmt.Sprintf("已选第 %d 段：%s（%d 行）", sel+1, desc, it.Lines))
+}
+
+func selectedIndexes(side int) []int {
+	count := int(int32(sendMsg(sideListHwnd(side), lbGetSelCount, 0, 0)))
+	if count <= 0 {
+		return nil
+	}
+	buf := make([]int32, count)
+	n := int(int32(sendMsg(sideListHwnd(side), lbGetSelItems, uintptr(count), uintptr(unsafe.Pointer(&buf[0])))))
+	var out []int
+	for i := 0; i < n && i < count; i++ {
+		if int(buf[i]) >= 0 && int(buf[i]) < len(arrangeItems[side]) {
+			out = append(out, int(buf[i]))
+		}
+	}
+	return out
+}
+
+func toggleSelectAll(side int) {
+	if len(arrangeItems[side]) == 0 {
+		return
+	}
+	all := len(selectedIndexes(side)) == len(arrangeItems[side])
+	for i := range arrangeItems[side] {
+		v := uintptr(1)
+		if all {
+			v = 0
+		}
+		sendMsg(sideListHwnd(side), lbSetSel, v, uintptr(i))
+	}
+	updateFooter(side)
 }
 
 func selectedIndex(side int) int {
@@ -482,6 +537,8 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 					arrangeSaveSide(side, false)
 				case ctrlID(side, kindSaveAs):
 					arrangeSaveSide(side, true)
+				case ctrlID(side, kindSelectAll):
+					toggleSelectAll(side)
 				}
 			}
 		}
@@ -534,18 +591,22 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 }
 
 func moveSelectedToOther(side int) {
-	sel := selectedIndex(side)
-	if sel < 0 {
-		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选一个条目。", sideName(side)), "还差一步", mbOK|mbIconWarning)
+	idxs := selectedIndexes(side)
+	if len(idxs) == 0 {
+		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选条目（可 Ctrl/Shift 多选）。", sideName(side)), "还差一步", mbOK|mbIconWarning)
 		return
 	}
 	pushUndo()
 	other := 1 - side
-	left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, other, len(arrangeItems[other]))
+	left, right, start := MoveItems(arrangeItems[0], arrangeItems[1], side, idxs, other, len(arrangeItems[other]))
 	arrangeItems[0], arrangeItems[1] = left, right
 	arrangeDirty = [2]bool{true, true}
-	refreshArrange(other, len(arrangeItems[other])-1)
-	arrStatus(fmt.Sprintf("已把条目移到 %s 栏末尾。%s", sideName(other), bottomTotals()))
+	var sel []int
+	for i := 0; i < len(idxs); i++ {
+		sel = append(sel, start+i)
+	}
+	refreshArrangeMulti(other, sel)
+	arrStatus(fmt.Sprintf("已把 %d 个条目移到 %s 栏末尾。%s", len(idxs), sideName(other), bottomTotals()))
 }
 
 func moveAll(side int) {
@@ -563,16 +624,26 @@ func moveAll(side int) {
 }
 
 func deleteSelected(side int) {
-	sel := selectedIndex(side)
-	if sel < 0 {
-		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选一个条目，再点「删除」。", sideName(side)), "还差一步", mbOK|mbIconWarning)
+	idxs := selectedIndexes(side)
+	if len(idxs) == 0 {
+		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选条目（可多选），再点「删除」。", sideName(side)), "还差一步", mbOK|mbIconWarning)
 		return
 	}
 	pushUndo()
-	arrangeItems[side] = append(arrangeItems[side][:sel], arrangeItems[side][sel+1:]...)
+	del := map[int]bool{}
+	for _, i := range idxs {
+		del[i] = true
+	}
+	var keep []SegmentItem
+	for i, it := range arrangeItems[side] {
+		if !del[i] {
+			keep = append(keep, it)
+		}
+	}
+	arrangeItems[side] = keep
 	arrangeDirty[side] = true
-	refreshArrange(side, sel)
-	arrStatus("已删除选中的分段条目（原文件不受影响，Ctrl+Z 可撤销）。")
+	refreshArrange(side, idxs[0])
+	arrStatus(fmt.Sprintf("已删除 %d 个分段条目（原文件不受影响，Ctrl+Z 可撤销）。", len(idxs)))
 }
 
 func clearSide(side int) {
@@ -752,7 +823,22 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 				}
 				dragging = true
 				dragSnapshot = [2][]SegmentItem{copyItems(arrangeItems[0]), copyItems(arrangeItems[1])}
-				createGhost(arrangeItems[dragSide][dragIndex].Display(), pt)
+				// 拖的是已选中的一组就整组走，否则只拖当前一条
+				dragIndexes = selectedIndexes(dragSide)
+				inGroup := false
+				for _, i := range dragIndexes {
+					if i == dragIndex {
+						inGroup = true
+					}
+				}
+				if !inGroup || len(dragIndexes) == 0 {
+					dragIndexes = []int{dragIndex}
+				}
+				ghostText := arrangeItems[dragSide][dragIndex].Display()
+				if len(dragIndexes) > 1 {
+					ghostText = fmt.Sprintf("%d 个分段", len(dragIndexes))
+				}
+				createGhost(ghostText, pt)
 				procSetTimer.Call(hwnd, 1, 50, 0)
 				// 列表框按下时已被系统捕获鼠标，不要再 SetCapture 抢（会误取消拖动）
 			}
@@ -777,6 +863,12 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			return 0
 		case ctrl&0x8000 != 0 && (wParam == 'Z' || wParam == 'z'):
 			doUndo()
+			return 0
+		case ctrl&0x8000 != 0 && (wParam == 'A' || wParam == 'a'):
+			for i := range arrangeItems[side] {
+				sendMsg(sideListHwnd(side), lbSetSel, 1, uintptr(i))
+			}
+			updateFooter(side)
 			return 0
 		case wParam == 0x2E: // Delete
 			deleteSelected(side)
@@ -846,18 +938,26 @@ func updateDragTarget(pt point) {
 			continue
 		}
 		dragTargetOK = true
-		if side == dragSide && (idx == dragIndex || idx == dragIndex+1) {
+		// 整组已在目标位置就不动（插入点在组首之前或组尾之后都算原地）
+		if side == dragSide && len(dragIndexes) > 0 &&
+			idx >= dragIndexes[0] && idx <= dragIndexes[len(dragIndexes)-1]+1 &&
+			dragIndexes[len(dragIndexes)-1]-dragIndexes[0] == len(dragIndexes)-1 {
 			return
 		}
-		toIndex := idx
-		if side == dragSide && toIndex > dragIndex {
-			toIndex--
+		groupSize := len(dragIndexes)
+		left, right, start := MoveItems(arrangeItems[0], arrangeItems[1], dragSide, dragIndexes, side, idx)
+		if start < 0 {
+			return
 		}
-		left, right := MoveItem(arrangeItems[0], arrangeItems[1], dragSide, dragIndex, side, toIndex)
 		arrangeItems[0], arrangeItems[1] = left, right
-		dragSide, dragIndex = side, toIndex
-		refreshArrange(dragSide, dragIndex)
-		arrStatus(fmt.Sprintf("正在拖动：条目已到 %s 栏第 %d 个位置，松开鼠标定版，Esc 取消。", sideName(side), dragIndex+1))
+		dragSide = side
+		dragIndex = start
+		dragIndexes = nil
+		for i := 0; i < groupSize; i++ {
+			dragIndexes = append(dragIndexes, start+i)
+		}
+		refreshArrangeMulti(dragSide, dragIndexes)
+		arrStatus(fmt.Sprintf("正在拖动：已到 %s 栏第 %d 个位置，松开鼠标定版，Esc 取消。", sideName(side), dragIndex+1))
 		return
 	}
 	arrStatus("把条目拖回 A 栏或 B 栏里松开；拖到列表外松开会恢复原顺序。")
@@ -899,8 +999,8 @@ func finishDrag() {
 		undoStack = append(undoStack, dragSnapshot)
 		arrangeDirty = [2]bool{true, true}
 	}
-	refreshArrange(side, index)
-	arrStatus(fmt.Sprintf("已移动到 %s 栏第 %d 个位置。%s", sideName(side), index+1, bottomTotals()))
+	refreshArrangeMulti(side, dragIndexes)
+	arrStatus(fmt.Sprintf("已移动 %d 个条目到 %s 栏第 %d 个位置。%s", len(dragIndexes), sideName(side), index+1, bottomTotals()))
 }
 
 func cancelDrag() {
