@@ -274,7 +274,7 @@ func buildArrangeControls() {
 
 	// 底部状态栏
 	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 660, 20, idBottomStatus, fontHint)
-	scHint := arrControl("STATIC", "Ctrl+Z 撤销 · Delete 删除选中 · 拖拽 排序/跨栏移动 · Esc 取消拖动",
+	scHint := arrControl("STATIC", "Ctrl+拖动 框选 · Ctrl+Z 撤销 · Delete 删除 · 拖拽 排序/跨栏 · Esc 取消",
 		wsChild|wsVisible|ssRight, 0, 700, 712, 464, 20, 0, fontHint)
 	hintHwnds[scHint] = true
 }
@@ -817,7 +817,11 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
 		clearOtherSelection(side)
 		updateFooter(side)
-		if idx >= 0 && idx < len(arrangeItems[side]) && !arrangeSaving {
+		// 按住 Ctrl/Shift 按下是框选/连选，不启动条目拖动，交给列表框自己处理
+		ctrlDown, _, _ := procGetKeyState.Call(0x11)
+		shiftDown, _, _ := procGetKeyState.Call(0x10)
+		if idx >= 0 && idx < len(arrangeItems[side]) && !arrangeSaving &&
+			ctrlDown&0x8000 == 0 && shiftDown&0x8000 == 0 {
 			dragPotential = true
 			dragging = false
 			dragSide = side
