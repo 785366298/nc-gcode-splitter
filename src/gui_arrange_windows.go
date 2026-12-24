@@ -15,15 +15,20 @@ import (
 )
 
 var (
-	procSetWindowLongPtrW   = user32.NewProc("SetWindowLongPtrW")
-	procCallWindowProcW     = user32.NewProc("CallWindowProcW")
-	procSetCapture          = user32.NewProc("SetCapture")
-	procReleaseCapture      = user32.NewProc("ReleaseCapture")
-	procGetCursorPos        = user32.NewProc("GetCursorPos")
-	procGetWindowRect       = user32.NewProc("GetWindowRect")
-	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
-	procGetSaveFileNameW    = comdlg32.NewProc("GetSaveFileNameW")
-	procDragQueryPoint      = shell32.NewProc("DragQueryPoint")
+	procSetWindowLongPtrW    = user32.NewProc("SetWindowLongPtrW")
+	procCallWindowProcW      = user32.NewProc("CallWindowProcW")
+	procSetCapture           = user32.NewProc("SetCapture")
+	procReleaseCapture       = user32.NewProc("ReleaseCapture")
+	procGetCursorPos         = user32.NewProc("GetCursorPos")
+	procGetWindowRect        = user32.NewProc("GetWindowRect")
+	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
+	procGetSaveFileNameW     = comdlg32.NewProc("GetSaveFileNameW")
+	procSetCursor            = user32.NewProc("SetCursor")
+	procSetTimer             = user32.NewProc("SetTimer")
+	procKillTimer            = user32.NewProc("KillTimer")
+	procMoveWindow           = user32.NewProc("MoveWindow")
+	procSetLayeredWindowAttr = user32.NewProc("SetLayeredWindowAttributes")
+	procDragQueryPoint       = shell32.NewProc("DragQueryPoint")
 )
 
 const (
@@ -31,6 +36,10 @@ const (
 	wmLButtonUp      = 0x0202
 	wmMouseMove      = 0x0200
 	wmCaptureChanged = 0x0215
+	wmTimer          = 0x0113
+	wmKeyDown        = 0x0100
+	lbGetTopIndex    = 0x018E
+	lbSetTopIndex    = 0x0197
 	lbAddString      = 0x0180
 	lbResetContent   = 0x0184
 	lbSetCurSel      = 0x0186
@@ -84,7 +93,10 @@ var (
 	dragStart     point
 	dragTargetOK  bool
 	dragToSide    int
-	dragToIndex   int // 插入位置（按原列表算，0..len）
+	dragToIndex   int              // 插入位置（按原列表算，0..len）
+	dragSnapshot  [2][]SegmentItem // 拖动开始时的顺序，取消时恢复
+	ghostHwnd     uintptr          // 跟随鼠标的半透明条目标签
+	arrangeFont   uintptr
 )
 
 func arrangeMsg(text, title string, flags uintptr) int {
@@ -146,6 +158,7 @@ func arrControl(class, text string, style, exStyle uintptr, x, y, w, h, id int, 
 
 func buildArrangeControls() {
 	font := makeFont(10, false)
+	arrangeFont = font
 	fontTitle := makeFont(14, true)
 	fontHint := makeFont(9, false)
 
@@ -205,9 +218,13 @@ func refreshArrange(selSide, selIndex int) {
 		if lb == 0 {
 			continue
 		}
+		top := int(int32(sendMsg(lb, lbGetTopIndex, 0, 0)))
 		sendMsg(lb, lbResetContent, 0, 0)
 		for _, it := range arrangeItems[side] {
 			sendMsg(lb, lbAddString, 0, u16ptr(u16(it.Display())))
+		}
+		if top > 0 {
+			sendMsg(lb, lbSetTopIndex, uintptr(top), 0)
 		}
 		if selSide == side && selIndex >= 0 && selIndex < len(arrangeItems[side]) {
 			sendMsg(lb, lbSetCurSel, uintptr(selIndex), 0)
@@ -450,8 +467,18 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 					break
 				}
 				dragging = true
+				dragSnapshot = [2][]SegmentItem{
+					append([]SegmentItem{}, arrangeItems[0]...),
+					append([]SegmentItem{}, arrangeItems[1]...),
+				}
+				createGhost(arrangeItems[dragSide][dragIndex].Display(), pt)
+				procSetTimer.Call(hwnd, 1, 50, 0)
 				// 注意：列表框在按下时已被系统捕获鼠标，后续移动/松开消息都会发到这里。
 				// 不要再 SetCapture 抢一次——那会触发 WM_CAPTURECHANGED 把拖动误取消（v1.2.0 的 bug）。
+			}
+			moveGhost(pt)
+			if cur, _, _ := procLoadCursorW.Call(0, 32646); cur != 0 { // IDC_SIZEALL
+				procSetCursor.Call(cur)
 			}
 			updateDragTarget(pt)
 			return 0
@@ -464,9 +491,25 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			return 0
 		}
 		dragPotential = false
+	case wmKeyDown:
+		if dragging && wParam == 0x1B { // Esc 取消拖动，恢复原顺序
+			cancelDrag()
+			return 0
+		}
+	case wmTimer:
+		if dragging {
+			pt := cursorPos()
+			autoScroll(pt)
+			moveGhost(pt)
+			updateDragTarget(pt)
+			return 0
+		}
 	case wmCaptureChanged:
 		// lParam 是新获得捕获的窗口；还是自己就别取消拖动
 		if lParam != hwnd {
+			if dragging {
+				cancelDrag()
+			}
 			dragPotential = false
 			dragging = false
 		}
@@ -512,51 +555,130 @@ func insertionIndexAt(side int, pt point) int {
 	return len(items)
 }
 
+// updateDragTarget 拖动中实时换位：条目跟着鼠标走，松手即定版，不用猜落点。
 func updateDragTarget(pt point) {
 	dragTargetOK = false
 	for side := 0; side < 2; side++ {
-		if idx := insertionIndexAt(side, pt); idx >= 0 {
-			dragTargetOK = true
-			dragToSide = side
-			dragToIndex = idx
-			// 用选中高亮指示落点
-			sel := idx
-			if sel >= len(arrangeItems[side]) {
-				sel = len(arrangeItems[side]) - 1
-			}
-			if sel >= 0 {
-				sendMsg(sideListHwnd(side), lbSetCurSel, uintptr(sel), 0)
-			}
-			sideName := "左"
-			if side == 1 {
-				sideName = "右"
-			}
-			arrStatus(fmt.Sprintf("松开鼠标：把条目放到%s列表第 %d 个位置。", sideName, idx+1))
+		idx := insertionIndexAt(side, pt)
+		if idx < 0 {
+			continue
+		}
+		dragTargetOK = true
+		dragToSide = side
+		dragToIndex = idx
+		// 已在目标位置（插入点在自己前面或后面都算原地）就不动
+		if side == dragSide && (idx == dragIndex || idx == dragIndex+1) {
 			return
 		}
+		toIndex := idx
+		if side == dragSide && toIndex > dragIndex {
+			toIndex--
+		}
+		left, right := MoveItem(arrangeItems[0], arrangeItems[1], dragSide, dragIndex, side, toIndex)
+		arrangeItems[0], arrangeItems[1] = left, right
+		dragSide, dragIndex = side, toIndex
+		refreshArrange(dragSide, dragIndex)
+		sideName := "左"
+		if side == 1 {
+			sideName = "右"
+		}
+		arrStatus(fmt.Sprintf("正在拖动：条目已到%s列表第 %d 个位置，松开鼠标定版，Esc 取消。", sideName, dragIndex+1))
+		return
 	}
-	arrStatus("把条目拖到左或右列表里松开鼠标。")
+	arrStatus("把条目拖回左或右列表里松开；拖到列表外松开会恢复原顺序。")
+}
+
+func endDragCommon() {
+	procKillTimer.Call(sideListHwnd(0), 1)
+	procKillTimer.Call(sideListHwnd(1), 1)
+	destroyGhost()
+	dragPotential = false
+	dragging = false
 }
 
 func finishDrag() {
-	if !dragTargetOK {
-		refreshArrange(dragSide, dragIndex)
-		arrStatus("已取消移动，条目回到原位置。")
+	ok := dragTargetOK
+	side, index := dragSide, dragIndex
+	endDragCommon()
+	if !ok {
+		arrangeItems = dragSnapshot
+		refreshArrange(-1, -1)
+		arrStatus("已取消移动，恢复拖动前的顺序。")
 		return
 	}
-	toIndex := dragToIndex
-	// 同侧移动：插入位置是按原列表算的，MoveItem 先移除再插入，需修正
-	if dragToSide == dragSide && toIndex > dragIndex {
-		toIndex--
-	}
-	left, right := MoveItem(arrangeItems[0], arrangeItems[1], dragSide, dragIndex, dragToSide, toIndex)
-	arrangeItems[0], arrangeItems[1] = left, right
-	refreshArrange(dragToSide, toIndex)
+	refreshArrange(side, index)
 	sideName := "左"
-	if dragToSide == 1 {
+	if side == 1 {
 		sideName = "右"
 	}
-	arrStatus(fmt.Sprintf("已移动到%s列表第 %d 个位置。", sideName, toIndex+1))
+	arrStatus(fmt.Sprintf("已移动到%s列表第 %d 个位置。", sideName, index+1))
+}
+
+func cancelDrag() {
+	endDragCommon()
+	arrangeItems = dragSnapshot
+	refreshArrange(-1, -1)
+	arrStatus("已取消拖动，恢复原顺序。")
+}
+
+// autoScroll 鼠标靠近列表上下边缘时自动滚动，条目多时也能拖到底。
+func autoScroll(pt point) {
+	for side := 0; side < 2; side++ {
+		var rc rect
+		procGetWindowRect.Call(sideListHwnd(side), uintptr(unsafe.Pointer(&rc)))
+		if pt.x < rc.left || pt.x >= rc.right {
+			continue
+		}
+		top := int(int32(sendMsg(sideListHwnd(side), lbGetTopIndex, 0, 0)))
+		edge := int32(sc(24))
+		switch {
+		case pt.y >= rc.top && pt.y < rc.top+edge && top > 0:
+			sendMsg(sideListHwnd(side), lbSetTopIndex, uintptr(top-1), 0)
+		case pt.y < rc.bottom && pt.y > rc.bottom-edge:
+			sendMsg(sideListHwnd(side), lbSetTopIndex, uintptr(top+1), 0)
+		}
+	}
+}
+
+// ---- 跟随鼠标的半透明条目标签 ----
+
+func createGhost(text string, pt point) {
+	destroyGhost()
+	if r := []rune(text); len(r) > 36 {
+		text = string(r[:36]) + "…"
+	}
+	// WS_POPUP|WS_BORDER，扩展样式：分层半透明+不挡鼠标+置顶+不进任务栏
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0x00080000|0x00000020|0x00000008|0x00000080,
+		u16ptr(u16("STATIC")), u16ptr(u16("  "+text)),
+		0x80000000|wsBorder,
+		uintptr(int(pt.x)+sc(14)), uintptr(int(pt.y)+sc(16)),
+		uintptr(sc(320)), uintptr(sc(26)),
+		arrangeHwnd, 0, 0, 0)
+	if hwnd == 0 {
+		return
+	}
+	ghostHwnd = hwnd
+	if arrangeFont != 0 {
+		sendMsg(ghostHwnd, wmSetFont, arrangeFont, 1)
+	}
+	procSetLayeredWindowAttr.Call(ghostHwnd, 0, 205, 2) // LWA_ALPHA
+	procShowWindow.Call(ghostHwnd, 4)                   // SW_SHOWNOACTIVATE
+}
+
+func moveGhost(pt point) {
+	if ghostHwnd != 0 {
+		procMoveWindow.Call(ghostHwnd,
+			uintptr(int(pt.x)+sc(14)), uintptr(int(pt.y)+sc(16)),
+			uintptr(sc(320)), uintptr(sc(26)), 1)
+	}
+}
+
+func destroyGhost() {
+	if ghostHwnd != 0 {
+		procDestroyWindow.Call(ghostHwnd)
+		ghostHwnd = 0
+	}
 }
 
 // ---- 保存 ----
