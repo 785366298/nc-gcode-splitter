@@ -2,13 +2,18 @@
 
 package main
 
-// 分段排序/合并窗口：左右两个列表框，拖入 NC 文件按刀具拆成条目，
-// 条目可在同侧拖动排序、左右互拖；保存按左右分配各拼成一个新 NC 文件。
+// 分段排序/合并窗口（v1.3.0 按双栏布局重排）：
+// 左右 A/B 两栏各有工具栏（添加/移动/删除/清空/升序/查看代码）和保存/另存为，
+// 中间一列移动按钮（选中右移/全部右移/两栏互换/选中左移/全部左移/撤销）。
+// 拖入 NC 文件按刀具拆成条目，条目可拖动实时换位、左右互拖；
+// 保存按栏拼成新 NC 文件，绝不覆盖原文件。
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -17,18 +22,17 @@ import (
 var (
 	procSetWindowLongPtrW    = user32.NewProc("SetWindowLongPtrW")
 	procCallWindowProcW      = user32.NewProc("CallWindowProcW")
-	procSetCapture           = user32.NewProc("SetCapture")
-	procReleaseCapture       = user32.NewProc("ReleaseCapture")
 	procGetCursorPos         = user32.NewProc("GetCursorPos")
 	procGetWindowRect        = user32.NewProc("GetWindowRect")
 	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
 	procGetSaveFileNameW     = comdlg32.NewProc("GetSaveFileNameW")
+	procDragQueryPoint       = shell32.NewProc("DragQueryPoint")
 	procSetCursor            = user32.NewProc("SetCursor")
 	procSetTimer             = user32.NewProc("SetTimer")
 	procKillTimer            = user32.NewProc("KillTimer")
 	procMoveWindow           = user32.NewProc("MoveWindow")
 	procSetLayeredWindowAttr = user32.NewProc("SetLayeredWindowAttributes")
-	procDragQueryPoint       = shell32.NewProc("DragQueryPoint")
+	procGetKeyState          = user32.NewProc("GetKeyState")
 )
 
 const (
@@ -38,12 +42,12 @@ const (
 	wmCaptureChanged = 0x0215
 	wmTimer          = 0x0113
 	wmKeyDown        = 0x0100
-	lbGetTopIndex    = 0x018E
-	lbSetTopIndex    = 0x0197
 	lbAddString      = 0x0180
 	lbResetContent   = 0x0184
 	lbSetCurSel      = 0x0186
 	lbGetCurSel      = 0x0188
+	lbGetTopIndex    = 0x018E
+	lbSetTopIndex    = 0x0197
 	lbGetItemRect    = 0x0198
 	lbItemFromPoint  = 0x01A9
 	lbsNotify        = 0x0001
@@ -53,54 +57,96 @@ const (
 	wsCaption        = 0x00C00000
 	wsSysMenu        = 0x00080000
 	wsMinimizeBox    = 0x00020000
+	ssRight          = 0x0002
+	ssCenter         = 0x0001
 )
 
-// 排序窗口控件 ID
+// 控件 ID：每栏一组（base + side*100 + kind），中间列和状态栏单独编号
 const (
-	idArrLeftList = 2001 + iota
-	idArrRightList
-	idArrLeftLabel
-	idArrRightLabel
-	idArrAddLeft
-	idArrAddRight
-	idArrClear
-	idArrDelete
-	idArrSave
-	idArrSaveAs
-	idArrStatus
-	idArrMoveUp
-	idArrMoveDown
-	idArrToLeft
-	idArrToRight
+	kindList = 1 + iota
+	kindTitle
+	kindPanelStatus
+	kindAdd
+	kindMoveOther
+	kindDelete
+	kindClear
+	kindSort
+	kindCode
+	kindFooter
+	kindSave
+	kindSaveAs
 )
+
+const (
+	idMidSelRight = 2301 + iota
+	idMidAllRight
+	idMidSwap
+	idMidSelLeft
+	idMidAllLeft
+	idMidUndo
+	idBottomStatus
+)
+
+func ctrlID(side, kind int) int { return 2000 + side*100 + kind }
 
 type point struct{ x, y int32 }
 
 var (
 	arrangeHwnd    uintptr
 	arrangeCtrl    = map[int]uintptr{}
-	arrangeItems   [2][]SegmentItem // 0=左 1=右
+	arrangeItems   [2][]SegmentItem // 0=A栏(左) 1=B栏(右)
+	arrangeDirty   [2]bool
 	arrangeSaving  bool
+	savingSide     int
 	arrangeSaveErr error
 	arrangeSavedTo []string
+	undoStack      [][2][]SegmentItem
 
-	oldListProc = map[uintptr]uintptr{}
-	// 拖动条目状态
+	oldListProc   = map[uintptr]uintptr{}
 	dragPotential bool
 	dragging      bool
 	dragSide      int
 	dragIndex     int
 	dragStart     point
 	dragTargetOK  bool
-	dragToSide    int
-	dragToIndex   int              // 插入位置（按原列表算，0..len）
-	dragSnapshot  [2][]SegmentItem // 拖动开始时的顺序，取消时恢复
-	ghostHwnd     uintptr          // 跟随鼠标的半透明条目标签
+	dragSnapshot  [2][]SegmentItem
+	ghostHwnd     uintptr
 	arrangeFont   uintptr
 )
 
+func sideName(side int) string {
+	if side == 0 {
+		return "A"
+	}
+	return "B"
+}
+
 func arrangeMsg(text, title string, flags uintptr) int {
 	return msgBoxOwner(arrangeHwnd, text, title, flags)
+}
+
+func copyItems(items []SegmentItem) []SegmentItem {
+	return append([]SegmentItem{}, items...)
+}
+
+func pushUndo() {
+	undoStack = append(undoStack, [2][]SegmentItem{copyItems(arrangeItems[0]), copyItems(arrangeItems[1])})
+	if len(undoStack) > 50 {
+		undoStack = undoStack[len(undoStack)-50:]
+	}
+}
+
+func doUndo() {
+	if len(undoStack) == 0 {
+		arrStatus("没有可撤销的操作。")
+		return
+	}
+	last := undoStack[len(undoStack)-1]
+	undoStack = undoStack[:len(undoStack)-1]
+	arrangeItems = last
+	arrangeDirty = [2]bool{true, true}
+	refreshArrange(-1, -1)
+	arrStatus("已撤销上一步。")
 }
 
 func openArrangeWindow() {
@@ -126,13 +172,13 @@ func openArrangeWindow() {
 		lpszClassName: className,
 		hIconSm:       icon,
 	}
-	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))) // 已注册过会失败，忽略即可
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	style := uintptr(wsCaption | wsSysMenu | wsMinimizeBox)
-	rc := rect{0, 0, int32(sc(980)), int32(sc(640))}
+	rc := rect{0, 0, int32(sc(1180)), int32(sc(744))}
 	procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, wsExAcceptFiles)
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("分段排序 / 合并")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("分段排序 / 合并 — 双栏刀具分段")),
 		style, 0x80000000, 0x80000000,
 		uintptr(int(rc.right-rc.left)), uintptr(int(rc.bottom-rc.top)),
 		0, 0, hInst, 0)
@@ -162,86 +208,171 @@ func buildArrangeControls() {
 	fontTitle := makeFont(14, true)
 	fontHint := makeFont(9, false)
 
-	h := arrControl("STATIC", "分段排序 / 合并", wsChild|wsVisible, 0, 16, 12, 400, 24, 0, fontTitle)
-	_ = h
+	arrControl("STATIC", "双栏 NC 刀具分段", wsChild|wsVisible, 0, 16, 12, 400, 24, 0, fontTitle)
 	hint := arrControl("STATIC",
-		"把 NC 文件拖进左或右列表（按主窗口当前的分段规则拆成刀具条目，可拖多个文件）。条目用鼠标拖动：同侧上下排序，左右互相移动。\r\n"+
-			"保存：左、右各拼成一个新文件（原名_左 / 原名_右，只有一侧时为原名_重排），放在原文件旁，绝不覆盖原文件。另存为：自己选路径和文件名。",
-		wsChild|wsVisible, 0, 16, 40, 948, 34, 0, fontHint)
+		"把 NC 文件拖进 A 栏或 B 栏，按主窗口当前规则按刀具分段；条目可拖动排序/跨栏移动，保存按栏生成新文件，不覆盖原文件。",
+		wsChild|wsVisible, 0, 16, 40, 1148, 18, 0, fontHint)
 	hintHwnds[hint] = true
 
-	arrControl("STATIC", "左列表", wsChild|wsVisible, 0, 16, 80, 460, 20, idArrLeftLabel, font)
-	arrControl("STATIC", "右列表", wsChild|wsVisible, 0, 504, 80, 460, 20, idArrRightLabel, font)
-
-	listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH)
-	left := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 16, 104, 460, 384, idArrLeftList, font)
-	right := arrControl("LISTBOX", "", listStyle, wsExClientEdge, 504, 104, 460, 384, idArrRightList, font)
-	for _, lb := range []uintptr{left, right} {
+	for side := 0; side < 2; side++ {
+		x := 16
+		moveText := "右移 →"
+		if side == 1 {
+			x = 664
+			moveText = "← 左移"
+		}
+		arrControl("STATIC", "", wsChild|wsVisible, 0, x, 68, 300, 20, ctrlID(side, kindTitle), font)
+		st := arrControl("STATIC", "", wsChild|wsVisible|ssRight, 0, x+300, 68, 200, 20, ctrlID(side, kindPanelStatus), fontHint)
+		hintHwnds[st] = true
+		// 工具栏
+		arrControl("BUTTON", "添加 NC", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x, 94, 76, 30, ctrlID(side, kindAdd), font)
+		arrControl("BUTTON", moveText, wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+84, 94, 64, 30, ctrlID(side, kindMoveOther), font)
+		arrControl("BUTTON", "删除", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+156, 94, 64, 30, ctrlID(side, kindDelete), font)
+		arrControl("BUTTON", "清空", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+228, 94, 64, 30, ctrlID(side, kindClear), font)
+		arrControl("BUTTON", "刀号升序", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+300, 94, 84, 30, ctrlID(side, kindSort), font)
+		arrControl("BUTTON", "查看代码", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+392, 94, 108, 30, ctrlID(side, kindCode), font)
+		// 列表
+		listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH)
+		lb := arrControl("LISTBOX", "", listStyle, wsExClientEdge, x, 132, 500, 520, ctrlID(side, kindList), font)
 		procDragAcceptFiles.Call(lb, 1)
-		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), // GWLP_WNDPROC = -4
-			syscall.NewCallback(listBoxProc))
+		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), syscall.NewCallback(listBoxProc))
 		oldListProc[lb] = old
+		// 栏脚：选中信息 + 保存/另存为
+		arrControl("STATIC", "未选择刀具段", wsChild|wsVisible, 0, x, 668, 290, 20, ctrlID(side, kindFooter), fontHint)
+		arrControl("BUTTON", "保存", wsChild|wsVisible|wsTabStop|bsPushButton, 0, x+298, 660, 96, 36, ctrlID(side, kindSave), font)
+		arrControl("BUTTON", "另存为", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, x+402, 660, 98, 36, ctrlID(side, kindSaveAs), font)
 	}
 
-	arrControl("BUTTON", "添加文件到左列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 496, 170, 30, idArrAddLeft, font)
-	arrControl("BUTTON", "添加文件到右列表…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 504, 496, 170, 30, idArrAddRight, font)
-	arrControl("BUTTON", "清空两边", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 684, 496, 130, 30, idArrClear, font)
-	arrControl("BUTTON", "删除选中条目", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 824, 496, 140, 30, idArrDelete, font)
-	// 选中条目后点按钮也能挪（拖动之外的保险操作）
-	arrControl("BUTTON", "上移", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 534, 110, 30, idArrMoveUp, font)
-	arrControl("BUTTON", "下移", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 134, 534, 110, 30, idArrMoveDown, font)
-	arrControl("BUTTON", "移到左列表", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 252, 534, 140, 30, idArrToLeft, font)
-	arrControl("BUTTON", "移到右列表", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 400, 534, 140, 30, idArrToRight, font)
+	// 中间移动列
+	midX := 528
+	ml := arrControl("STATIC", "移动操作", wsChild|wsVisible|ssCenter, 0, midX, 180, 124, 20, 0, fontHint)
+	hintHwnds[ml] = true
+	midBtns := []struct {
+		id   int
+		text string
+	}{
+		{idMidSelRight, "选中右移 →"},
+		{idMidAllRight, "全部右移 →"},
+		{idMidSwap, "两栏互换"},
+		{idMidSelLeft, "← 选中左移"},
+		{idMidAllLeft, "← 全部左移"},
+		{idMidUndo, "撤销 (Ctrl+Z)"},
+	}
+	for i, b := range midBtns {
+		arrControl("BUTTON", b.text, wsChild|wsVisible|wsTabStop|bsPushButton, 0, midX, 208+i*46, 124, 36, b.id, font)
+	}
+	dropHint := arrControl("STATIC", "拖入 .nc\r\n自动分段\r\n拖动排序", wsChild|wsVisible|ssCenter|wsBorder, 0, midX, 500, 124, 76, 0, fontHint)
+	hintHwnds[dropHint] = true
 
-	arrControl("BUTTON", "保存", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, 16, 576, 180, 40, idArrSave, font)
-	arrControl("BUTTON", "另存为…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 208, 576, 180, 40, idArrSaveAs, font)
-	arrControl("STATIC", "把 NC 文件拖进任意一个列表开始。", wsChild|wsVisible, 0, 404, 586, 560, 20, idArrStatus, font)
+	// 底部状态栏
+	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 800, 20, idBottomStatus, fontHint)
+	scHint := arrControl("STATIC", "Ctrl+Z 撤销 · Delete 删除选中 · 拖拽 排序/跨栏移动 · Esc 取消拖动",
+		wsChild|wsVisible|ssRight, 0, 700, 712, 464, 20, 0, fontHint)
+	hintHwnds[scHint] = true
 }
 
 func arrStatus(s string) {
-	if h := arrangeCtrl[idArrStatus]; h != 0 {
+	if h := arrangeCtrl[idBottomStatus]; h != 0 {
 		setText(h, s)
 	}
 }
 
-func sideListHwnd(side int) uintptr {
-	if side == 0 {
-		return arrangeCtrl[idArrLeftList]
+func sideListHwnd(side int) uintptr { return arrangeCtrl[ctrlID(side, kindList)] }
+
+func rowText(i int, it SegmentItem) string {
+	desc := it.Label
+	if it.Name != "" {
+		desc += "  " + it.Name
 	}
-	return arrangeCtrl[idArrRightList]
+	return fmt.Sprintf("%d    %s    %s", i+1, desc, filepath.Base(it.SourcePath))
 }
 
-// refreshArrange 重填两个列表；selSide/selIndex 指定刷新后选中哪一项（-1 不选）。
 func refreshArrange(selSide, selIndex int) {
+	totalLines := 0
+	sources := map[string]bool{}
 	for side := 0; side < 2; side++ {
+		items := arrangeItems[side]
+		lines := 0
+		for _, it := range items {
+			lines += it.Lines
+			sources[it.SourcePath] = true
+		}
+		totalLines += lines
+		if h := arrangeCtrl[ctrlID(side, kindTitle)]; h != 0 {
+			setText(h, fmt.Sprintf("NC 分段列表 %s    %d 段", sideName(side), len(items)))
+		}
+		if h := arrangeCtrl[ctrlID(side, kindPanelStatus)]; h != 0 {
+			state := "已保存"
+			if arrangeDirty[side] {
+				state = "未保存"
+			}
+			if len(items) == 0 {
+				state = "空栏"
+			}
+			setText(h, fmt.Sprintf("%s 栏清单 · %s · %d 行代码", sideName(side), state, lines))
+		}
 		lb := sideListHwnd(side)
-		if lb == 0 {
-			continue
+		if lb != 0 {
+			top := int(int32(sendMsg(lb, lbGetTopIndex, 0, 0)))
+			sendMsg(lb, lbResetContent, 0, 0)
+			for i, it := range items {
+				sendMsg(lb, lbAddString, 0, u16ptr(u16(rowText(i, it))))
+			}
+			if top > 0 {
+				sendMsg(lb, lbSetTopIndex, uintptr(top), 0)
+			}
+			if selSide == side && selIndex >= 0 && selIndex < len(items) {
+				sendMsg(lb, lbSetCurSel, uintptr(selIndex), 0)
+			}
 		}
-		top := int(int32(sendMsg(lb, lbGetTopIndex, 0, 0)))
-		sendMsg(lb, lbResetContent, 0, 0)
-		for _, it := range arrangeItems[side] {
-			sendMsg(lb, lbAddString, 0, u16ptr(u16(it.Display())))
-		}
-		if top > 0 {
-			sendMsg(lb, lbSetTopIndex, uintptr(top), 0)
-		}
-		if selSide == side && selIndex >= 0 && selIndex < len(arrangeItems[side]) {
-			sendMsg(lb, lbSetCurSel, uintptr(selIndex), 0)
-		}
+		has := len(items) > 0 && !arrangeSaving
+		enable(arrangeCtrl[ctrlID(side, kindSave)], has)
+		enable(arrangeCtrl[ctrlID(side, kindSaveAs)], has)
+		updateFooter(side)
 	}
-	if h := arrangeCtrl[idArrLeftLabel]; h != 0 {
-		setText(h, fmt.Sprintf("左列表（%d 个分段）", len(arrangeItems[0])))
-	}
-	if h := arrangeCtrl[idArrRightLabel]; h != 0 {
-		setText(h, fmt.Sprintf("右列表（%d 个分段）", len(arrangeItems[1])))
-	}
-	has := len(arrangeItems[0])+len(arrangeItems[1]) > 0 && !arrangeSaving
-	enable(arrangeCtrl[idArrSave], has)
-	enable(arrangeCtrl[idArrSaveAs], has)
+	_ = totalLines
+	_ = sources
 }
 
-// mainSettings 读主窗口当前分段设置（排序窗口拆分时用同一套规则）。
+func bottomTotals() string {
+	totalLines := 0
+	sources := map[string]bool{}
+	for side := 0; side < 2; side++ {
+		for _, it := range arrangeItems[side] {
+			totalLines += it.Lines
+			sources[it.SourcePath] = true
+		}
+	}
+	return fmt.Sprintf("来自 %d 个 NC 文件 · 共 %d 个刀具段 · %d 行代码",
+		len(sources), len(arrangeItems[0])+len(arrangeItems[1]), totalLines)
+}
+
+func updateFooter(side int) {
+	h := arrangeCtrl[ctrlID(side, kindFooter)]
+	if h == 0 {
+		return
+	}
+	sel := selectedIndex(side)
+	if sel < 0 {
+		setText(h, "未选择刀具段")
+		return
+	}
+	it := arrangeItems[side][sel]
+	desc := it.Label
+	if it.Name != "" {
+		desc += " " + it.Name
+	}
+	setText(h, fmt.Sprintf("已选第 %d 段：%s（%d 行）", sel+1, desc, it.Lines))
+}
+
+func selectedIndex(side int) int {
+	sel := int(int32(sendMsg(sideListHwnd(side), lbGetCurSel, 0, 0)))
+	if sel < 0 || sel >= len(arrangeItems[side]) {
+		return -1
+	}
+	return sel
+}
+
 func mainSettings() (preset int, custom string, toolComment bool, header int) {
 	preset = int(sendMsg(controls[idPresetCombo], cbGetCurSel, 0, 0))
 	header = int(sendMsg(controls[idHeaderCombo], cbGetCurSel, 0, 0))
@@ -258,7 +389,7 @@ func mainSettings() (preset int, custom string, toolComment bool, header int) {
 
 func addFilesToSide(side int, paths []string) {
 	preset, custom, toolComment, header := mainSettings()
-	added := 0
+	var parsed []SegmentItem
 	var failures []string
 	for _, p := range paths {
 		items, err := ParseSegments(p, preset, custom, toolComment, header)
@@ -266,16 +397,14 @@ func addFilesToSide(side int, paths []string) {
 			failures = append(failures, err.Error())
 			continue
 		}
-		arrangeItems[side] = append(arrangeItems[side], items...)
-		added += len(items)
+		parsed = append(parsed, items...)
 	}
-	refreshArrange(side, len(arrangeItems[side])-added)
-	sideName := "左"
-	if side == 1 {
-		sideName = "右"
-	}
-	if added > 0 {
-		arrStatus(fmt.Sprintf("已把 %d 个分段加进%s列表。拖动条目可排序或左右移动。", added, sideName))
+	if len(parsed) > 0 {
+		pushUndo()
+		arrangeItems[side] = append(arrangeItems[side], parsed...)
+		arrangeDirty[side] = true
+		refreshArrange(side, len(arrangeItems[side])-len(parsed))
+		arrStatus(fmt.Sprintf("就绪 · 已把 %d 个分段加进 %s 栏。%s", len(parsed), sideName(side), bottomTotals()))
 	}
 	if len(failures) > 0 {
 		arrangeMsg(strings.Join(failures, "\n\n"), "有文件没加进来", mbOK|mbIconWarning)
@@ -304,57 +433,78 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 	}()
 	switch msg {
 	case wmCommand:
-		switch int(wParam & 0xFFFF) {
-		case idArrAddLeft:
-			if p := pickNCFile(arrangeHwnd); p != "" {
-				addFilesToSide(0, []string{p})
-			}
-		case idArrAddRight:
-			if p := pickNCFile(arrangeHwnd); p != "" {
-				addFilesToSide(1, []string{p})
-			}
-		case idArrDelete:
-			deleteSelected()
-		case idArrMoveUp:
-			moveSelectedByButton(-1, -1)
-		case idArrMoveDown:
-			moveSelectedByButton(1, -1)
-		case idArrToLeft:
-			moveSelectedByButton(0, 0)
-		case idArrToRight:
-			moveSelectedByButton(0, 1)
-		case idArrClear:
-			if len(arrangeItems[0])+len(arrangeItems[1]) == 0 {
+		id := int(wParam & 0xFFFF)
+		code := int(wParam >> 16)
+		// 列表选中变化更新栏脚
+		for side := 0; side < 2; side++ {
+			if id == ctrlID(side, kindList) && code == 1 { // LBN_SELCHANGE
+				updateFooter(side)
 				return 0
 			}
-			if arrangeMsg("确定清空左右两个列表吗？\n（只是清掉列表，原文件不受影响。）", "确认清空", mbYesNo|mbIconQuest) == idYes {
-				arrangeItems = [2][]SegmentItem{}
+		}
+		switch id {
+		case idMidSelRight:
+			moveSelectedToOther(0)
+		case idMidSelLeft:
+			moveSelectedToOther(1)
+		case idMidAllRight:
+			moveAll(0)
+		case idMidAllLeft:
+			moveAll(1)
+		case idMidSwap:
+			if len(arrangeItems[0])+len(arrangeItems[1]) > 0 {
+				pushUndo()
+				arrangeItems[0], arrangeItems[1] = arrangeItems[1], arrangeItems[0]
+				arrangeDirty = [2]bool{true, true}
 				refreshArrange(-1, -1)
-				arrStatus("列表已清空。把 NC 文件拖进任意一个列表开始。")
+				arrStatus("两栏已互换。" + bottomTotals())
 			}
-		case idArrSave:
-			arrangeSave(false)
-		case idArrSaveAs:
-			arrangeSave(true)
+		case idMidUndo:
+			doUndo()
+		default:
+			for side := 0; side < 2; side++ {
+				switch id {
+				case ctrlID(side, kindAdd):
+					if p := pickNCFile(arrangeHwnd); p != "" {
+						addFilesToSide(side, []string{p})
+					}
+				case ctrlID(side, kindMoveOther):
+					moveSelectedToOther(side)
+				case ctrlID(side, kindDelete):
+					deleteSelected(side)
+				case ctrlID(side, kindClear):
+					clearSide(side)
+				case ctrlID(side, kindSort):
+					sortSide(side)
+				case ctrlID(side, kindCode):
+					viewCode(side)
+				case ctrlID(side, kindSave):
+					arrangeSaveSide(side, false)
+				case ctrlID(side, kindSaveAs):
+					arrangeSaveSide(side, true)
+				}
+			}
 		}
 		return 0
 	case wmDropFiles:
 		var pt point
 		procDragQueryPoint.Call(wParam, uintptr(unsafe.Pointer(&pt)))
 		side := 0
-		if int(pt.x) > sc(490) {
+		if int(pt.x) > sc(590) {
 			side = 1
 		}
 		addFilesToSide(side, droppedFiles(wParam))
 		return 0
 	case wmArrangeDone:
 		arrangeSaving = false
-		refreshArrange(-1, -1)
 		if arrangeSaveErr != nil {
+			refreshArrange(-1, -1)
 			arrStatus("保存失败，看弹窗说明。")
 			arrangeMsg(arrangeSaveErr.Error(), "保存失败", mbOK|mbIconError)
 		} else {
-			arrStatus("保存完成：" + strings.Join(arrangeSavedTo, "；"))
+			arrangeDirty[savingSide] = false
+			refreshArrange(-1, -1)
+			arrStatus("保存完成：" + strings.Join(arrangeSavedTo, "；") + "。" + bottomTotals())
 			arrangeMsg("保存完成！已生成新文件（原文件没动）：\n\n"+strings.Join(arrangeSavedTo, "\n"),
 				"保存完成", mbOK|mbIconInfo)
 		}
@@ -374,6 +524,7 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 		procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
+		destroyGhost()
 		arrangeHwnd = 0
 		arrangeCtrl = map[int]uintptr{}
 		return 0
@@ -382,52 +533,185 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 	return r
 }
 
-// moveSelectedByButton 按钮挪条目：delta=-1 上移/+1 下移；toSide=0/1 移到对侧末尾。
-func moveSelectedByButton(delta, toSide int) {
-	for side := 0; side < 2; side++ {
-		sel := int(int32(sendMsg(sideListHwnd(side), lbGetCurSel, 0, 0)))
-		if sel < 0 || sel >= len(arrangeItems[side]) {
-			continue
-		}
-		if toSide >= 0 {
-			if toSide == side {
-				arrStatus("条目已经在这一侧了。")
-				return
-			}
-			left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, toSide, len(arrangeItems[toSide]))
-			arrangeItems[0], arrangeItems[1] = left, right
-			refreshArrange(toSide, len(arrangeItems[toSide])-1)
-			arrStatus("已移到另一侧列表末尾。")
-			return
-		}
-		target := sel + delta
-		if target < 0 || target >= len(arrangeItems[side]) {
-			arrStatus("已经到头了，挪不动。")
-			return
-		}
-		left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, side, target)
-		arrangeItems[0], arrangeItems[1] = left, right
-		refreshArrange(side, target)
-		arrStatus("已移动条目位置。")
+func moveSelectedToOther(side int) {
+	sel := selectedIndex(side)
+	if sel < 0 {
+		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选一个条目。", sideName(side)), "还差一步", mbOK|mbIconWarning)
 		return
 	}
-	arrangeMsg("先在左或右列表里点选一个条目，再点移动按钮。", "还差一步", mbOK|mbIconWarning)
+	pushUndo()
+	other := 1 - side
+	left, right := MoveItem(arrangeItems[0], arrangeItems[1], side, sel, other, len(arrangeItems[other]))
+	arrangeItems[0], arrangeItems[1] = left, right
+	arrangeDirty = [2]bool{true, true}
+	refreshArrange(other, len(arrangeItems[other])-1)
+	arrStatus(fmt.Sprintf("已把条目移到 %s 栏末尾。%s", sideName(other), bottomTotals()))
 }
 
-func deleteSelected() {
-	for side := 0; side < 2; side++ {
-		sel := int(int32(sendMsg(sideListHwnd(side), lbGetCurSel, 0, 0)))
-		if sel >= 0 && sel < len(arrangeItems[side]) {
-			arrangeItems[side] = append(arrangeItems[side][:sel], arrangeItems[side][sel+1:]...)
-			refreshArrange(side, sel)
-			arrStatus("已删除选中的分段条目（原文件不受影响）。")
-			return
+func moveAll(side int) {
+	if len(arrangeItems[side]) == 0 {
+		arrStatus(fmt.Sprintf("%s 栏是空的，没什么可移。", sideName(side)))
+		return
+	}
+	pushUndo()
+	other := 1 - side
+	arrangeItems[other] = append(arrangeItems[other], arrangeItems[side]...)
+	arrangeItems[side] = nil
+	arrangeDirty = [2]bool{true, true}
+	refreshArrange(-1, -1)
+	arrStatus(fmt.Sprintf("已全部移到 %s 栏。%s", sideName(other), bottomTotals()))
+}
+
+func deleteSelected(side int) {
+	sel := selectedIndex(side)
+	if sel < 0 {
+		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选一个条目，再点「删除」。", sideName(side)), "还差一步", mbOK|mbIconWarning)
+		return
+	}
+	pushUndo()
+	arrangeItems[side] = append(arrangeItems[side][:sel], arrangeItems[side][sel+1:]...)
+	arrangeDirty[side] = true
+	refreshArrange(side, sel)
+	arrStatus("已删除选中的分段条目（原文件不受影响，Ctrl+Z 可撤销）。")
+}
+
+func clearSide(side int) {
+	if len(arrangeItems[side]) == 0 {
+		return
+	}
+	if arrangeMsg(fmt.Sprintf("确定清空 %s 栏吗？\n（只是清掉列表，原文件不受影响，Ctrl+Z 可撤销。）", sideName(side)),
+		"确认清空", mbYesNo|mbIconQuest) != idYes {
+		return
+	}
+	pushUndo()
+	arrangeItems[side] = nil
+	arrangeDirty[side] = true
+	refreshArrange(-1, -1)
+	arrStatus(fmt.Sprintf("%s 栏已清空。%s", sideName(side), bottomTotals()))
+}
+
+func toolNumber(label string) int {
+	if strings.HasPrefix(label, "T") {
+		if n, err := strconv.Atoi(label[1:]); err == nil {
+			return n
 		}
 	}
-	arrangeMsg("先在左或右列表里点选一个条目，再点「删除选中条目」。", "还差一步", mbOK|mbIconWarning)
+	return 999999
 }
 
-// ---- 列表框子类：拖文件进来 + 鼠标拖条目 ----
+func sortSide(side int) {
+	if len(arrangeItems[side]) < 2 {
+		return
+	}
+	pushUndo()
+	sort.SliceStable(arrangeItems[side], func(i, j int) bool {
+		a, b := arrangeItems[side][i], arrangeItems[side][j]
+		if toolNumber(a.Label) != toolNumber(b.Label) {
+			return toolNumber(a.Label) < toolNumber(b.Label)
+		}
+		if a.SourcePath != b.SourcePath {
+			return a.SourcePath < b.SourcePath
+		}
+		return a.Start < b.Start
+	})
+	arrangeDirty[side] = true
+	refreshArrange(side, 0)
+	arrStatus(fmt.Sprintf("%s 栏已按刀号升序（程序头在最前）。", sideName(side)))
+}
+
+// ---- 查看代码 ----
+
+var codeViewHwnd uintptr
+
+func viewCode(side int) {
+	sel := selectedIndex(side)
+	if sel < 0 {
+		arrangeMsg(fmt.Sprintf("先在 %s 栏里点选一个条目，再点「查看代码」。", sideName(side)), "还差一步", mbOK|mbIconWarning)
+		return
+	}
+	it := arrangeItems[side][sel]
+	f, err := os.Open(it.SourcePath)
+	if err != nil {
+		arrangeMsg("打不开来源文件："+err.Error(), "查看代码失败", mbOK|mbIconError)
+		return
+	}
+	defer f.Close()
+	const capBytes = 256 * 1024
+	n := it.End - it.Start
+	truncated := false
+	if n > capBytes {
+		n = capBytes
+		truncated = true
+	}
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, it.Start); err != nil && len(buf) > 0 {
+		// 读不满也尽量显示已读部分
+	}
+	text := decodeText(buf)
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\n", "\r\n")
+	if truncated {
+		text += "\r\n……（太长，只显示前 256KB）"
+	}
+	openCodeView(fmt.Sprintf("%s %s — %s", it.Label, it.Name, filepath.Base(it.SourcePath)), text)
+}
+
+func openCodeView(title, text string) {
+	if codeViewHwnd != 0 {
+		procDestroyWindow.Call(codeViewHwnd)
+		codeViewHwnd = 0
+	}
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	cursor, _, _ := procLoadCursorW.Call(0, 32512)
+	bgBrush, _, _ := procGetSysColorBrush.Call(5)
+	className := u16("NCSplitCodeView")
+	wc := wndClassEx{
+		cbSize:        uint32(unsafe.Sizeof(wndClassEx{})),
+		lpfnWndProc:   syscall.NewCallback(codeViewProc),
+		hInstance:     hInst,
+		hCursor:       cursor,
+		hbrBackground: bgBrush,
+		lpszClassName: className,
+	}
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	style := uintptr(wsCaption | wsSysMenu | wsMinimizeBox)
+	rc := rect{0, 0, int32(sc(760)), int32(sc(560))}
+	procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, 0)
+	hwnd, _, _ := procCreateWindowExW.Call(0, u16ptr(className), u16ptr(u16(title)),
+		style, 0x80000000, 0x80000000,
+		uintptr(int(rc.right-rc.left)), uintptr(int(rc.bottom-rc.top)),
+		arrangeHwnd, 0, hInst, 0)
+	if hwnd == 0 {
+		return
+	}
+	codeViewHwnd = hwnd
+	edit := createControlParent(hwnd, "EDIT", text,
+		wsChild|wsVisible|wsVScroll|esMultiLine|esReadOnly|esAutoVScroll|esWantReturn,
+		wsExClientEdge, 8, 8, 744, 544, 0, arrangeFont)
+	_ = edit
+	procShowWindow.Call(hwnd, 1)
+	procUpdateWindow.Call(hwnd)
+}
+
+func codeViewProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+		}
+	}()
+	switch msg {
+	case wmClose:
+		procDestroyWindow.Call(hwnd)
+		return 0
+	case wmDestroy:
+		codeViewHwnd = 0
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	return r
+}
+
+// ---- 列表框子类：拖文件进来 + 鼠标拖条目 + 快捷键 ----
 
 func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
 	defer func() {
@@ -436,7 +720,7 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		}
 	}()
 	side := 0
-	if hwnd == arrangeCtrl[idArrRightList] {
+	if hwnd == sideListHwnd(1) {
 		side = 1
 	}
 	switch msg {
@@ -447,8 +731,8 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		x := int(int16(lParam & 0xFFFF))
 		y := int(int16((lParam >> 16) & 0xFFFF))
 		idx := itemIndexAt(side, x, y)
-		// 先让系统处理选中，再记录可能的拖动
 		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
+		updateFooter(side)
 		if idx >= 0 && idx < len(arrangeItems[side]) && !arrangeSaving {
 			dragPotential = true
 			dragging = false
@@ -467,14 +751,10 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 					break
 				}
 				dragging = true
-				dragSnapshot = [2][]SegmentItem{
-					append([]SegmentItem{}, arrangeItems[0]...),
-					append([]SegmentItem{}, arrangeItems[1]...),
-				}
+				dragSnapshot = [2][]SegmentItem{copyItems(arrangeItems[0]), copyItems(arrangeItems[1])}
 				createGhost(arrangeItems[dragSide][dragIndex].Display(), pt)
 				procSetTimer.Call(hwnd, 1, 50, 0)
-				// 注意：列表框在按下时已被系统捕获鼠标，后续移动/松开消息都会发到这里。
-				// 不要再 SetCapture 抢一次——那会触发 WM_CAPTURECHANGED 把拖动误取消（v1.2.0 的 bug）。
+				// 列表框按下时已被系统捕获鼠标，不要再 SetCapture 抢（会误取消拖动）
 			}
 			moveGhost(pt)
 			if cur, _, _ := procLoadCursorW.Call(0, 32646); cur != 0 { // IDC_SIZEALL
@@ -486,14 +766,20 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 	case wmLButtonUp:
 		if dragging {
 			finishDrag()
-			dragPotential = false
-			dragging = false
 			return 0
 		}
 		dragPotential = false
 	case wmKeyDown:
-		if dragging && wParam == 0x1B { // Esc 取消拖动，恢复原顺序
+		ctrl, _, _ := procGetKeyState.Call(0x11) // VK_CONTROL
+		switch {
+		case dragging && wParam == 0x1B: // Esc
 			cancelDrag()
+			return 0
+		case ctrl&0x8000 != 0 && (wParam == 'Z' || wParam == 'z'):
+			doUndo()
+			return 0
+		case wParam == 0x2E: // Delete
+			deleteSelected(side)
 			return 0
 		}
 	case wmTimer:
@@ -505,7 +791,6 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			return 0
 		}
 	case wmCaptureChanged:
-		// lParam 是新获得捕获的窗口；还是自己就别取消拖动
 		if lParam != hwnd {
 			if dragging {
 				cancelDrag()
@@ -524,17 +809,15 @@ func cursorPos() point {
 	return pt
 }
 
-// itemIndexAt 列表客户区坐标 (x,y) 处的条目下标，没有返回 -1。
 func itemIndexAt(side, x, y int) int {
 	lParam := uintptr(uint32(uint16(x)) | uint32(uint16(y))<<16)
 	r := sendMsg(sideListHwnd(side), lbItemFromPoint, 0, lParam)
-	if r>>16 != 0 { // 高字非 0 = 点在条目区之外
+	if r>>16 != 0 {
 		return -1
 	}
 	return int(r & 0xFFFF)
 }
 
-// insertionIndexAt 屏幕坐标 pt 落在某侧列表时算插入位置（0..len），不在列表内返回 -1。
 func insertionIndexAt(side int, pt point) int {
 	var rc rect
 	procGetWindowRect.Call(sideListHwnd(side), uintptr(unsafe.Pointer(&rc)))
@@ -542,8 +825,7 @@ func insertionIndexAt(side int, pt point) int {
 		return -1
 	}
 	clientY := int(pt.y - rc.top)
-	items := arrangeItems[side]
-	for i := range items {
+	for i := range arrangeItems[side] {
 		var ir rect
 		if sendMsg(sideListHwnd(side), lbGetItemRect, uintptr(i), uintptr(unsafe.Pointer(&ir))) == ^uintptr(0) {
 			continue
@@ -552,10 +834,10 @@ func insertionIndexAt(side int, pt point) int {
 			return i
 		}
 	}
-	return len(items)
+	return len(arrangeItems[side])
 }
 
-// updateDragTarget 拖动中实时换位：条目跟着鼠标走，松手即定版，不用猜落点。
+// updateDragTarget 拖动中实时换位：条目跟着鼠标走，松手即定版。
 func updateDragTarget(pt point) {
 	dragTargetOK = false
 	for side := 0; side < 2; side++ {
@@ -564,9 +846,6 @@ func updateDragTarget(pt point) {
 			continue
 		}
 		dragTargetOK = true
-		dragToSide = side
-		dragToIndex = idx
-		// 已在目标位置（插入点在自己前面或后面都算原地）就不动
 		if side == dragSide && (idx == dragIndex || idx == dragIndex+1) {
 			return
 		}
@@ -578,14 +857,10 @@ func updateDragTarget(pt point) {
 		arrangeItems[0], arrangeItems[1] = left, right
 		dragSide, dragIndex = side, toIndex
 		refreshArrange(dragSide, dragIndex)
-		sideName := "左"
-		if side == 1 {
-			sideName = "右"
-		}
-		arrStatus(fmt.Sprintf("正在拖动：条目已到%s列表第 %d 个位置，松开鼠标定版，Esc 取消。", sideName, dragIndex+1))
+		arrStatus(fmt.Sprintf("正在拖动：条目已到 %s 栏第 %d 个位置，松开鼠标定版，Esc 取消。", sideName(side), dragIndex+1))
 		return
 	}
-	arrStatus("把条目拖回左或右列表里松开；拖到列表外松开会恢复原顺序。")
+	arrStatus("把条目拖回 A 栏或 B 栏里松开；拖到列表外松开会恢复原顺序。")
 }
 
 func endDragCommon() {
@@ -594,6 +869,20 @@ func endDragCommon() {
 	destroyGhost()
 	dragPotential = false
 	dragging = false
+}
+
+func sameOrder(a, b [2][]SegmentItem) bool {
+	for side := 0; side < 2; side++ {
+		if len(a[side]) != len(b[side]) {
+			return false
+		}
+		for i := range a[side] {
+			if a[side][i] != b[side][i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func finishDrag() {
@@ -606,12 +895,12 @@ func finishDrag() {
 		arrStatus("已取消移动，恢复拖动前的顺序。")
 		return
 	}
-	refreshArrange(side, index)
-	sideName := "左"
-	if side == 1 {
-		sideName = "右"
+	if !sameOrder(dragSnapshot, arrangeItems) {
+		undoStack = append(undoStack, dragSnapshot)
+		arrangeDirty = [2]bool{true, true}
 	}
-	arrStatus(fmt.Sprintf("已移动到%s列表第 %d 个位置。", sideName, index+1))
+	refreshArrange(side, index)
+	arrStatus(fmt.Sprintf("已移动到 %s 栏第 %d 个位置。%s", sideName(side), index+1, bottomTotals()))
 }
 
 func cancelDrag() {
@@ -621,7 +910,6 @@ func cancelDrag() {
 	arrStatus("已取消拖动，恢复原顺序。")
 }
 
-// autoScroll 鼠标靠近列表上下边缘时自动滚动，条目多时也能拖到底。
 func autoScroll(pt point) {
 	for side := 0; side < 2; side++ {
 		var rc rect
@@ -647,7 +935,6 @@ func createGhost(text string, pt point) {
 	if r := []rune(text); len(r) > 36 {
 		text = string(r[:36]) + "…"
 	}
-	// WS_POPUP|WS_BORDER，扩展样式：分层半透明+不挡鼠标+置顶+不进任务栏
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0x00080000|0x00000020|0x00000008|0x00000080,
 		u16ptr(u16("STATIC")), u16ptr(u16("  "+text)),
@@ -662,8 +949,8 @@ func createGhost(text string, pt point) {
 	if arrangeFont != 0 {
 		sendMsg(ghostHwnd, wmSetFont, arrangeFont, 1)
 	}
-	procSetLayeredWindowAttr.Call(ghostHwnd, 0, 205, 2) // LWA_ALPHA
-	procShowWindow.Call(ghostHwnd, 4)                   // SW_SHOWNOACTIVATE
+	procSetLayeredWindowAttr.Call(ghostHwnd, 0, 205, 2)
+	procShowWindow.Call(ghostHwnd, 4) // SW_SHOWNOACTIVATE
 }
 
 func moveGhost(pt point) {
@@ -681,79 +968,54 @@ func destroyGhost() {
 	}
 }
 
-// ---- 保存 ----
+// ---- 保存（按栏） ----
 
-func arrangeSave(saveAs bool) {
+func arrangeSaveSide(side int, saveAs bool) {
 	if arrangeSaving {
 		return
 	}
-	left, right := arrangeItems[0], arrangeItems[1]
-	if len(left)+len(right) == 0 {
-		arrangeMsg("左右列表都是空的。\n先把 NC 文件拖进任意一个列表。", "还差一步", mbOK|mbIconWarning)
+	items := arrangeItems[side]
+	if len(items) == 0 {
+		arrangeMsg(fmt.Sprintf("%s 栏是空的。\n先把 NC 文件拖进 %s 栏。", sideName(side), sideName(side)), "还差一步", mbOK|mbIconWarning)
 		return
 	}
-	var leftPath, rightPath string
+	leftPath, rightPath := DefaultSavePaths(arrangeItems[0], arrangeItems[1])
+	outPath := leftPath
+	if side == 1 {
+		outPath = rightPath
+	}
 	if saveAs {
-		defLeft, defRight := DefaultSavePaths(left, right)
-		suggest := defLeft
-		if suggest == "" {
-			suggest = defRight
-		}
-		chosen := pickSaveFile(arrangeHwnd, filepath.Dir(suggest), filepath.Base(suggest))
+		chosen := pickSaveFile(arrangeHwnd, filepath.Dir(outPath), filepath.Base(outPath))
 		if chosen == "" {
-			return // 用户取消
+			return
 		}
-		leftPath, rightPath = SaveAsPaths(chosen, left, right)
-	} else {
-		leftPath, rightPath = DefaultSavePaths(left, right)
+		outPath = chosen
 	}
-
-	type job struct {
-		items []SegmentItem
-		path  string
-	}
-	var jobs []job
-	if len(left) > 0 {
-		jobs = append(jobs, job{left, leftPath})
-	}
-	if len(right) > 0 {
-		jobs = append(jobs, job{right, rightPath})
-	}
-	// 先检查：不许覆盖原文件；覆盖其他已有文件要确认
-	var existing []string
-	for _, j := range jobs {
-		absOut, _ := filepath.Abs(j.path)
-		for _, it := range append(append([]SegmentItem{}, left...), right...) {
-			if absSrc, err := filepath.Abs(it.SourcePath); err == nil && absSrc == absOut {
-				arrangeMsg(fmt.Sprintf("输出文件和原文件重名：\n%s\n\n为保护原文件不能这样保存，请换个文件名。", j.path),
-					"不能覆盖原文件", mbOK|mbIconWarning)
-				return
-			}
-		}
-		if _, err := os.Stat(j.path); err == nil {
-			existing = append(existing, j.path)
+	absOut, _ := filepath.Abs(outPath)
+	for _, it := range append(copyItems(arrangeItems[0]), arrangeItems[1]...) {
+		if absSrc, err := filepath.Abs(it.SourcePath); err == nil && absSrc == absOut {
+			arrangeMsg(fmt.Sprintf("输出文件和原文件重名：\n%s\n\n为保护原文件不能这样保存，请换个文件名。", outPath),
+				"不能覆盖原文件", mbOK|mbIconWarning)
+			return
 		}
 	}
-	if len(existing) > 0 {
-		if arrangeMsg("下面文件已经存在，保存会覆盖它们（原文件不受影响）：\n\n"+
-			strings.Join(existing, "\n")+"\n\n确定继续吗？", "确认覆盖", mbYesNo|mbIconQuest) != idYes {
+	if _, err := os.Stat(outPath); err == nil {
+		if arrangeMsg("下面文件已经存在，保存会覆盖它（原文件不受影响）：\n\n"+outPath+"\n\n确定继续吗？",
+			"确认覆盖", mbYesNo|mbIconQuest) != idYes {
 			arrStatus("已取消保存。")
 			return
 		}
 	}
-
 	arrangeSaving = true
+	savingSide = side
 	refreshArrange(-1, -1)
-	arrStatus("正在保存，请稍等……")
+	arrStatus(fmt.Sprintf("正在保存 %s 栏，请稍等……", sideName(side)))
+	itemsCopy := copyItems(items)
 	go func() {
 		arrangeSavedTo = nil
-		arrangeSaveErr = nil
-		for _, j := range jobs {
-			if err := WriteSegments(j.items, j.path); err != nil {
-				arrangeSaveErr = err
-				break
-			}
-			arrangeSavedTo = append(arrangeSavedTo, j.path)
+		arrangeSaveErr = WriteSegments(itemsCopy, outPath)
+		if arrangeSaveErr == nil {
+			arrangeSavedTo = []string{outPath}
 		}
 		procPostMessageW.Call(arrangeHwnd, wmArrangeDone, 0, 0)
 	}()
@@ -805,8 +1067,8 @@ func pickSaveFile(owner uintptr, initialDir, initialName string) string {
 		nFilterIndex: 1,
 		lpstrFile:    &fileBuf[0],
 		nMaxFile:     uint32(len(fileBuf)),
-		lpstrTitle:   u16("另存为（两侧都有分段时自动加 _左/_右）"),
-		flags:        0x00080000 | 0x00000800 | 0x00000008, // EXPLORER|PATHMUSTEXIST|HIDEREADONLY
+		lpstrTitle:   u16("另存为"),
+		flags:        0x00080000 | 0x00000800 | 0x00000008,
 		lpstrDefExt:  u16("nc"),
 	}
 	if initialDir != "" {
