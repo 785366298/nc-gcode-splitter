@@ -114,6 +114,7 @@ var (
 	dragSide      int
 	dragIndex     int
 	dragIndexes   []int // 正在拖的一组条目下标
+	pendingGroup  []int // 按下时已选中的整组（防列表框按下瞬间把多选收成单选）
 	dragStart     point
 	dragTargetOK  bool
 	dragSnapshot  [2][]SegmentItem
@@ -809,9 +810,11 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 		x := int(int16(lParam & 0xFFFF))
 		y := int(int16((lParam >> 16) & 0xFFFF))
 		idx := itemIndexAt(side, x, y)
+		// 按下前先记下已选中的整组：列表框默认处理会在按下瞬间把多选收成单选，
+		// 不记下来框选完就拖不过去（v1.3.5 的 bug）
+		preSel := selectedIndexes(side)
 		r, _, _ := procCallWindowProcW.Call(oldListProc[hwnd], hwnd, uintptr(msg), wParam, lParam)
 		clearOtherSelection(side)
-		updateFooter(side)
 		// 按住 Ctrl/Shift 按下是框选/连选，不启动条目拖动，交给列表框自己处理
 		ctrlDown, _, _ := procGetKeyState.Call(0x11)
 		shiftDown, _, _ := procGetKeyState.Call(0x10)
@@ -822,7 +825,20 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 			dragSide = side
 			dragIndex = idx
 			dragStart = cursorPos()
+			pendingGroup = nil
+			for _, i := range preSel {
+				if i == idx && len(preSel) > 1 {
+					pendingGroup = preSel
+				}
+			}
+			if len(pendingGroup) > 1 {
+				// 恢复整组选中显示，让用户看到拖的是整组
+				for _, i := range pendingGroup {
+					sendMsg(sideListHwnd(side), lbSetSel, 1, uintptr(i))
+				}
+			}
 		}
+		updateFooter(side)
 		return r
 	case wmMouseMove:
 		if dragPotential {
@@ -835,8 +851,11 @@ func listBoxProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr)
 				}
 				dragging = true
 				dragSnapshot = [2][]SegmentItem{copyItems(arrangeItems[0]), copyItems(arrangeItems[1])}
-				// 拖的是已选中的一组就整组走，否则只拖当前一条
-				dragIndexes = selectedIndexes(dragSide)
+				// 拖的是已选中的一组就整组走（优先用按下前记下的整组），否则只拖当前一条
+				dragIndexes = pendingGroup
+				if len(dragIndexes) == 0 {
+					dragIndexes = selectedIndexes(dragSide)
+				}
 				inGroup := false
 				for _, i := range dragIndexes {
 					if i == dragIndex {
