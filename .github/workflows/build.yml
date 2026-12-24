@@ -21,7 +21,7 @@ jobs:
 
       - name: 自测（分割核心，19 项）
         run: |
-          cd src && go vet ./... && go build -o /tmp/ncsplit-test . && cd ..
+          cd src && go vet ./... && go test ./... && go build -o /tmp/ncsplit-test . && cd ..
           NCSPLIT_BIN=/tmp/ncsplit-test python3 tests/run_tests.py
 
       - name: 生成图标与界面资源

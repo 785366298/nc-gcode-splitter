@@ -1,0 +1,122 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const sampleA = "%\nO1\n(中刀 TOOL - 20)\nT20 M06\nG00 X1\nT24 M06\nG00 X2\nM30\n"
+const sampleB = "%\nO2\nT01 M06\nG00 X9\nM30\n"
+
+func writeTemp(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestParseSegments(t *testing.T) {
+	p := writeTemp(t, "a.nc", sampleA)
+	items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("条目数=%d 期望3（程序头+T20+T24）", len(items))
+	}
+	if items[0].Label != "程序头" || items[1].Label != "T20" || items[1].Name != "中刀" || items[2].Label != "T24" {
+		t.Fatalf("条目不对: %+v", items)
+	}
+	// 条目区间拼回 = 原文件
+	var buf bytes.Buffer
+	data, _ := os.ReadFile(p)
+	for _, it := range items {
+		buf.Write(data[it.Start:it.End])
+	}
+	if buf.String() != sampleA {
+		t.Fatal("区间拼回与原文件不一致")
+	}
+}
+
+func TestMoveAndWriteReordered(t *testing.T) {
+	pa := writeTemp(t, "a.nc", sampleA)
+	pb := writeTemp(t, "b.nc", sampleB)
+	left, err := ParseSegments(pa, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := ParseSegments(pb, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 把左的 T24（下标2）移到右列表最前面；再把左的程序头移到左最后
+	left, right = MoveItem(left, right, 0, 2, 1, 0)
+	left, right = MoveItem(left, right, 0, 0, 0, len(left)-1)
+	if len(left) != 2 || len(right) != 3 {
+		t.Fatalf("移动后数量不对 left=%d right=%d", len(left), len(right))
+	}
+	out := filepath.Join(t.TempDir(), "out.nc")
+	if err := WriteSegments(right, out); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(out)
+	want := "T24 M06\nG00 X2\nM30\n" + sampleB
+	if string(got) != want {
+		t.Fatalf("右列表保存内容不对:\n%q\n期望:\n%q", got, want)
+	}
+	// 左列表：T20段 + 程序头
+	out2 := filepath.Join(t.TempDir(), "out2.nc")
+	if err := WriteSegments(left, out2); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := os.ReadFile(out2)
+	want2 := "(中刀 TOOL - 20)\nT20 M06\nG00 X1\n" + "%\nO1\n"
+	if string(got2) != want2 {
+		t.Fatalf("左列表保存内容不对:\n%q\n期望:\n%q", got2, want2)
+	}
+}
+
+func TestWriteRefusesOverwriteSource(t *testing.T) {
+	p := writeTemp(t, "a.nc", sampleA)
+	items, _ := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err := WriteSegments(items, p); err == nil {
+		t.Fatal("覆盖原文件应被拒绝")
+	}
+	data, _ := os.ReadFile(p)
+	if string(data) != sampleA {
+		t.Fatal("原文件被改动了")
+	}
+}
+
+func TestDefaultAndSaveAsPaths(t *testing.T) {
+	p := writeTemp(t, "零件.NC", sampleA)
+	items, _ := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	dir := filepath.Dir(p)
+	l, r := DefaultSavePaths(items, nil)
+	if l != filepath.Join(dir, "零件_重排.NC") || r != "" {
+		t.Fatalf("单侧默认路径不对: %q %q", l, r)
+	}
+	l, r = DefaultSavePaths(items[:1], items[1:])
+	if l != filepath.Join(dir, "零件_左.NC") || r != filepath.Join(dir, "零件_右.NC") {
+		t.Fatalf("双侧默认路径不对: %q %q", l, r)
+	}
+	l, r = SaveAsPaths(filepath.Join(dir, "新程序.nc"), items[:1], items[1:])
+	if l != filepath.Join(dir, "新程序_左.nc") || r != filepath.Join(dir, "新程序_右.nc") {
+		t.Fatalf("另存为双侧路径不对: %q %q", l, r)
+	}
+	l, r = SaveAsPaths(filepath.Join(dir, "新程序.nc"), items, nil)
+	if l != filepath.Join(dir, "新程序.nc") || r != "" {
+		t.Fatalf("另存为单侧路径不对: %q %q", l, r)
+	}
+}
+
+func TestParseNoToolChange(t *testing.T) {
+	p := writeTemp(t, "x.nc", "%\nG00 X0\nM30\n")
+	if _, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate); err == nil {
+		t.Fatal("无换刀行应报错")
+	}
+}

@@ -147,6 +147,7 @@ const (
 	idLogEdit
 	idStatus
 	idRuleHint
+	idArrangeBtn
 )
 
 var (
@@ -194,20 +195,27 @@ func enable(hwnd uintptr, on bool) {
 	procEnableWindow.Call(hwnd, v)
 }
 func msgBox(text, title string, flags uintptr) int {
-	r, _, _ := procMessageBoxW.Call(mainHwnd, u16ptr(u16(text)), u16ptr(u16(title)), flags)
+	return msgBoxOwner(mainHwnd, text, title, flags)
+}
+func msgBoxOwner(owner uintptr, text, title string, flags uintptr) int {
+	r, _, _ := procMessageBoxW.Call(owner, u16ptr(u16(text)), u16ptr(u16(title)), flags)
 	return int(r)
 }
 func sc(v int) int { return int(float64(v)*scaleFactor + 0.5) }
 
 func createControl(class, text string, style, exStyle uintptr, x, y, w, h, id int, font uintptr) uintptr {
+	return createControlParent(mainHwnd, class, text, style, exStyle, x, y, w, h, id, font)
+}
+
+func createControlParent(parent uintptr, class, text string, style, exStyle uintptr, x, y, w, h, id int, font uintptr) uintptr {
 	hwnd, _, _ := procCreateWindowExW.Call(
 		exStyle, u16ptr(u16(class)), u16ptr(u16(text)), style,
 		uintptr(sc(x)), uintptr(sc(y)), uintptr(sc(w)), uintptr(sc(h)),
-		mainHwnd, uintptr(id), 0, 0)
+		parent, uintptr(id), 0, 0)
 	if hwnd != 0 && font != 0 {
 		sendMsg(hwnd, wmSetFont, font, 1)
 	}
-	if id != 0 {
+	if id != 0 && parent == mainHwnd {
 		controls[id] = hwnd
 	}
 	return hwnd
@@ -304,13 +312,13 @@ func runGUI() {
 	}
 
 	// 客户区 780x664，换算成窗口大小
-	rc := rect{0, 0, int32(sc(780)), int32(sc(688))}
+	rc := rect{0, 0, int32(sc(780)), int32(sc(736))}
 	procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), wsOverlappedWindow, 0, wsExAcceptFiles)
 	winW := int(rc.right - rc.left)
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.1.1")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.2.0")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -417,19 +425,23 @@ func buildControls() {
 	createControl("BUTTON", "分割前清空输出文件夹旧文件",
 		wsChild|wsVisible|wsTabStop|bsAutoCheckBox, 0, 16, 416, 420, 22, idClearCheck, font)
 
+	// 分段排序/合并入口
+	createControl("BUTTON", "分段排序 / 合并…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 448, 180, 36, idArrangeBtn, font)
+	label("打开独立窗口：把 NC 文件拖进左右列表，按刀具分段后拖动排序、左右分配，再保存成新程序。", 208, 456, 556, 20, fontHint, true)
+
 	// 操作区
-	createControl("BUTTON", "开始分割", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, 16, 448, 180, 40, idStartBtn, font)
-	createControl("BUTTON", "打开输出文件夹", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 208, 448, 160, 40, idOpenBtn, font)
+	createControl("BUTTON", "开始分割", wsChild|wsVisible|wsTabStop|bsDefPushButton, 0, 16, 496, 180, 40, idStartBtn, font)
+	createControl("BUTTON", "打开输出文件夹", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 208, 496, 160, 40, idOpenBtn, font)
 	enable(controls[idOpenBtn], false)
-	label("还没开始。选好文件点「开始分割」就行。", 380, 458, 384, 20, font, false)
+	label("还没开始。选好文件点「开始分割」就行。", 380, 506, 384, 20, font, false)
 	controls[idStatus] = lastLabelHwnd
 
-	createControl("msctls_progress32", "", wsChild|wsVisible, 0, 16, 500, 748, 18, idProgress, font)
+	createControl("msctls_progress32", "", wsChild|wsVisible, 0, 16, 548, 748, 18, idProgress, font)
 	sendMsg(controls[idProgress], pbmSetRange32, 0, 1000)
 	sendMsg(controls[idProgress], pbmSetPos, 0, 0)
 
 	createControl("EDIT", "", wsChild|wsVisible|wsVScroll|esMultiLine|esReadOnly|esAutoVScroll|esWantReturn,
-		wsExClientEdge, 16, 528, 748, 144, idLogEdit, font)
+		wsExClientEdge, 16, 576, 748, 144, idLogEdit, font)
 	appendLog("准备好了。用法：①选 NC 文件（或拖进来） ②确认输出位置 ③点「开始分割」。")
 }
 
@@ -485,6 +497,8 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
 			}
 		case idStartBtn:
 			startSplit()
+		case idArrangeBtn:
+			openArrangeWindow()
 		case idOpenBtn:
 			if lastFolder != "" {
 				procShellExecuteW.Call(0, u16ptr(u16("open")), u16ptr(u16(lastFolder)), 0, 0, 1)
