@@ -4,6 +4,8 @@ package main
 // 保存时按条目顺序把原文件的字节区间原样拼成新文件（不改内容、逐字节保真）。
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -114,8 +116,93 @@ func MoveItem(left, right []SegmentItem, fromSide, fromIndex, toSide, toIndex in
 	return sides[0], sides[1]
 }
 
-// WriteSegments 按条目顺序把字节区间拼成一个新文件。
-// 拒绝覆盖任何条目的来源原文件；先写临时文件，写完校验字节数再改名。
+// findM30 找一行里真正的 M30 代码位置（注释里的不算，M300 这种不算）。
+// 返回每个 M30 的 'M' 所在字节下标。
+func findM30(line []byte) []int {
+	var pos []int
+	depth := 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if depth > 0 {
+			if c == ')' {
+				depth--
+			}
+			continue
+		}
+		switch c {
+		case '(':
+			depth++
+		case ';':
+			return pos
+		case 'M', 'm':
+			if i+2 < len(line) && line[i+1] == '3' && line[i+2] == '0' {
+				prevOK := i == 0 || !isLetter(line[i-1])
+				nextOK := i+3 >= len(line) || line[i+3] < '0' || line[i+3] > '9'
+				if prevOK && nextOK {
+					pos = append(pos, i)
+					i += 2
+				}
+			}
+		}
+	}
+	return pos
+}
+
+func isLetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// forEachItemLine 按条目顺序逐行读来源字节区间（流式，内存只占一行）。
+func forEachItemLine(items []SegmentItem, fn func(line []byte, globalLine int64) error) error {
+	var globalLine int64
+	var curFile *os.File
+	var curPath string
+	closeCur := func() {
+		if curFile != nil {
+			curFile.Close()
+			curFile = nil
+			curPath = ""
+		}
+	}
+	defer closeCur()
+	for _, it := range items {
+		if it.SourcePath != curPath {
+			closeCur()
+			f, err := os.Open(it.SourcePath)
+			if err != nil {
+				return fmt.Errorf("打不开来源文件：%s\n原因：%v", it.SourcePath, err)
+			}
+			if st, err := f.Stat(); err != nil || st.Size() != it.SourceSize {
+				f.Close()
+				return fmt.Errorf("来源文件 %s 在拖进来之后被改动了（大小变了），已停止保存。\n请把条目删掉重新拖入该文件。", filepath.Base(it.SourcePath))
+			}
+			curFile, curPath = f, it.SourcePath
+		}
+		sr := io.NewSectionReader(curFile, it.Start, it.End-it.Start)
+		r := bufio.NewReaderSize(sr, 256*1024)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				globalLine++
+				if ferr := fn(line, globalLine); ferr != nil {
+					return ferr
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("读取来源文件失败：%v", err)
+			}
+		}
+	}
+	return nil
+}
+
+// WriteSegments 按条目顺序把字节区间拼成一个新文件，并处理 M30：
+// 中间所有 M30 改成 M01，只保留结尾的 M30；结尾没有 M30 就补一行
+// （有 % 结尾的补在 % 前面）。注释里的 (M30) 不动，其他内容逐字节原样。
+// 拒绝覆盖任何条目的来源原文件；先写临时文件，写完校验再改名。
 func WriteSegments(items []SegmentItem, outPath string) error {
 	if len(items) == 0 {
 		return fmt.Errorf("列表是空的，没有可保存的分段。")
@@ -133,6 +220,29 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return fmt.Errorf("输出文件夹不存在：%s", dir)
 	}
+
+	// 第一遍：找最后一个 M30 在哪一行、第几个，之后还有没有代码行
+	var lastM30Line int64 = -1
+	lastM30Ordinal := -1
+	codeAfterLastM30 := false
+	scanErr := forEachItemLine(items, func(line []byte, globalLine int64) error {
+		trimmed := strings.TrimSpace(string(line))
+		if pos := findM30(line); len(pos) > 0 {
+			lastM30Line = globalLine
+			lastM30Ordinal = len(pos) - 1
+			codeAfterLastM30 = false
+			return nil
+		}
+		if trimmed != "" && trimmed != "%" && lastM30Line >= 0 {
+			codeAfterLastM30 = true
+		}
+		return nil
+	})
+	if scanErr != nil {
+		return scanErr
+	}
+	needAppendM30 := lastM30Line < 0 || codeAfterLastM30
+
 	tmp, err := os.CreateTemp(dir, ".保存中-*.tmp")
 	if err != nil {
 		return fmt.Errorf("在输出文件夹里建不了文件：%s\n原因：%v\n请确认有写入权限、磁盘没满。", dir, err)
@@ -143,50 +253,79 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 		os.Remove(tmpName)
 		return err
 	}
-	buf := make([]byte, 256*1024)
-	var expect int64
-	// 同一来源文件连续条目共用一个打开句柄，少开文件
-	var curFile *os.File
-	var curPath string
-	closeCur := func() {
-		if curFile != nil {
-			curFile.Close()
-			curFile = nil
-			curPath = ""
+	w := bufio.NewWriterSize(tmp, 256*1024)
+	var written int64
+	write := func(b []byte) error {
+		n, err := w.Write(b)
+		written += int64(n)
+		return err
+	}
+	eol := []byte("\r\n")
+	endsWithNewline := true
+	var heldPercent [][]byte // 结尾的 % 行先扣住，补 M30 时插到它前面
+	flushHeld := func() error {
+		for _, h := range heldPercent {
+			if err := write(h); err != nil {
+				return err
+			}
+		}
+		heldPercent = nil
+		return nil
+	}
+	writeErr := forEachItemLine(items, func(line []byte, globalLine int64) error {
+		if bytes.HasSuffix(line, []byte("\r\n")) {
+			eol = []byte("\r\n")
+		} else if bytes.HasSuffix(line, []byte("\n")) {
+			eol = []byte("\n")
+		}
+		endsWithNewline = bytes.HasSuffix(line, []byte("\n"))
+		// 中间 M30 改 M01（同长度替换，其他字节不动）
+		out := line
+		if pos := findM30(line); len(pos) > 0 {
+			out = append([]byte{}, line...)
+			for ord, p := range pos {
+				if !needAppendM30 && globalLine == lastM30Line && ord == lastM30Ordinal {
+					continue // 结尾的 M30 保留
+				}
+				out[p+1] = '0'
+				out[p+2] = '1'
+			}
+		}
+		if strings.TrimSpace(string(line)) == "%" {
+			heldPercent = append(heldPercent, out)
+			return nil
+		}
+		if err := flushHeld(); err != nil {
+			return err
+		}
+		return write(out)
+	})
+	if writeErr != nil {
+		return fail(fmt.Errorf("写入时失败：%v\n没写完的临时文件已删除，原文件没动。", writeErr))
+	}
+	if needAppendM30 {
+		if !endsWithNewline && written > 0 {
+			if err := write(eol); err != nil {
+				return fail(err)
+			}
+		}
+		if err := write(append([]byte("M30"), eol...)); err != nil {
+			return fail(err)
 		}
 	}
-	defer closeCur()
-	for _, it := range items {
-		if it.SourcePath != curPath {
-			closeCur()
-			f, err := os.Open(it.SourcePath)
-			if err != nil {
-				return fail(fmt.Errorf("打不开来源文件：%s\n原因：%v", it.SourcePath, err))
-			}
-			if st, err := f.Stat(); err != nil || st.Size() != it.SourceSize {
-				f.Close()
-				return fail(fmt.Errorf("来源文件 %s 在拖进来之后被改动了（大小变了），已停止保存。\n请把条目删掉重新拖入该文件。", filepath.Base(it.SourcePath)))
-			}
-			curFile, curPath = f, it.SourcePath
-		}
-		if _, err := curFile.Seek(it.Start, io.SeekStart); err != nil {
-			return fail(fmt.Errorf("读取来源文件失败：%v", err))
-		}
-		n := it.End - it.Start
-		written, err := copyNProgress(tmp, curFile, n, buf, nil)
-		if err != nil || written != n {
-			return fail(fmt.Errorf("写入时失败：%v\n没写完的临时文件已删除，原文件没动。", err))
-		}
-		expect += n
+	if err := flushHeld(); err != nil {
+		return fail(err)
 	}
-	closeCur()
+	if err := w.Flush(); err != nil {
+		return fail(fmt.Errorf("写文件失败：%v", err))
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("写文件失败：%v", err)
 	}
-	if st, err := os.Stat(tmpName); err != nil || st.Size() != expect {
+	if st, err := os.Stat(tmpName); err != nil || st.Size() != written {
 		os.Remove(tmpName)
-		return fmt.Errorf("保存校验没通过：写出的大小和分段总大小对不上，已删除半成品，原文件没动。")
+		return fmt.Errorf("保存校验没通过：写出的大小对不上，已删除半成品，原文件没动。")
 	}
 	if err := os.Rename(tmpName, absOut); err != nil {
 		os.Remove(tmpName)
