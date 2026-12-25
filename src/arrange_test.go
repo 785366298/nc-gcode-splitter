@@ -267,3 +267,19 @@ func TestWriteAuditFixes(t *testing.T) {
 		t.Fatal("大小写不同路径覆盖原文件应被拒绝")
 	}
 }
+
+func TestM990NotRefused(t *testing.T) {
+	p := writeTemp(t, "m990.nc", "T01 M06\nM990\nM30\n")
+	items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out.nc")
+	if err := WriteSegments(items, out); err != nil {
+		t.Fatalf("M990 不应被误判为 M99 拒绝: %v", err)
+	}
+	got, _ := os.ReadFile(out)
+	if string(got) != "T01 M06\nM990\nM30\n" {
+		t.Fatalf("M990 应原样保留: %q", got)
+	}
+}

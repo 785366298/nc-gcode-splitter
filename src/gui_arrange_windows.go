@@ -669,7 +669,7 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 			refreshArrange(-1, -1)
 			arrStatus("保存完成：" + strings.Join(arrangeSavedTo, "；") + "。" + bottomTotals())
 			arrangeMsg("保存完成！已生成新文件（原文件没动）：\n\n"+strings.Join(arrangeSavedTo, "\n")+
-				"\n\n提醒：中间的 M30/M02 已改成 M01（可选停止，不能替代程序结束）；结尾统一 M30。"+
+				"\n\n提醒：开头保留首个 %/O 号，中间的 %/O 号已剔除；中间的 M30/M02 已改成 M01（可选停止，不能替代程序结束）；结尾统一 M30。"+
 				"\n上机前请核对程序头、坐标系、刀补与模态状态。",
 				"保存完成", mbOK|mbIconInfo)
 		}

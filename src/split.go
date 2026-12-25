@@ -705,7 +705,7 @@ func presetName(p int) string {
 
 var (
 	reModalG  = regexp.MustCompile(`(^|[^A-Z])G(54|55|56|57|58|59|20|21|90|91|17|18|19|40|41|42|43|49|80|98|99)([^0-9]|$)`)
-	reONumber = regexp.MustCompile(`^O[0-9]+([^0-9]|$)`)
+	reONumber = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+([^0-9]|$)`)
 	reG43     = regexp.MustCompile(`(^|[^A-Z])G43([^0-9]|$)`)
 	reToolNum = regexp.MustCompile(`^T([0-9]+)$`)
 )
@@ -832,6 +832,15 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 		if !hasG43 {
 			if err := writeLine("G43 H" + toolDigits + " (CHECK TOOL LENGTH OFFSET)"); err != nil {
 				return fail(err)
+			}
+		}
+	}
+	for _, line := range bodyLines {
+		for _, p := range findProgramEnd(line) {
+			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
+				tmp.Close()
+				os.Remove(tmpName)
+				return false, "段内有 M99（子程序返回），改成 M01 会让子程序体顺延执行，不生成包装版", nil
 			}
 		}
 	}

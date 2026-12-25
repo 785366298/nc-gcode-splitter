@@ -140,3 +140,21 @@ func TestWrapSafeRefusals(t *testing.T) {
 		t.Fatalf("已有 G43 不应重复补:\n%s", w)
 	}
 }
+
+func TestWrapM99Refused(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "sub.nc")
+	os.WriteFile(src, []byte("%\nO1\nG90 G54 G17\nT01 M06\nG00 X1\nM99\n%\n"), 0o644)
+	var logs []string
+	_, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true, WrapSafe: true,
+		Log: func(s string) { logs = append(logs, s) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sub_可上机", "001_T01_可上机.nc")); !os.IsNotExist(err) {
+		t.Fatal("含 M99 不应生成包装版")
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "M99") {
+		t.Fatalf("日志应说明 M99 拒绝原因: %v", logs)
+	}
+}

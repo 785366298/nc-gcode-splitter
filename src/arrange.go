@@ -1,7 +1,7 @@
 package main
 
 // 分段排序/合并核心：把 NC 文件按刀具拆成条目，条目可任意排序、左右分配，
-// 保存时按条目顺序拼接字节区间；除程序结束处理（中间 M30/M02/M99 改 M01、
+// 保存时按条目顺序拼接字节区间；除程序结束处理（中间 M30/M02 改 M01、含 M99 拒绝保存、
 // 结尾统一 M30）和剔除中间 %/O 程序号行外，其余内容逐字节原样。
 
 import (
@@ -318,7 +318,7 @@ func isPercentOrONumber(line []byte) bool {
 }
 
 // WriteSegments 按条目顺序拼接字节区间成新文件，并做程序结束处理：
-// 中间所有 M30/M02/M2/M99 改 M01，结尾统一 M30（原文件有 % 的结尾补 %）；
+// 中间所有 M30/M02/M2 改 M01（含 M99 拒绝保存），结尾统一 M30（原文件有 % 的结尾补 %）；
 // 段内 % 行和 O 程序号行剔除（机床读到中间 % 会提前结束）；
 // 段间缺换行自动补，中间 BOM 剔除；注释里的程序结束不动。
 // 拒绝覆盖来源原文件（大小写不敏感+SameFile）；先写临时文件校验再改名。
@@ -372,8 +372,10 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 		if isCodeLine(line) {
 			sawCode = true
 		}
-		if bytes.Contains(upperASCII(stripComments(line)), []byte("M99")) {
-			sawM99 = true
+		for _, p := range findProgramEnd(line) {
+			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
+				sawM99 = true // 词边界判定，M990/M991 不误判
+			}
 		}
 		if pos := findProgramEnd(line); len(pos) > 0 {
 			lastEndLine = globalLine
