@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -576,7 +574,9 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 			arrangeDirty[savingSide] = false
 			refreshArrange(-1, -1)
 			arrStatus("保存完成：" + strings.Join(arrangeSavedTo, "；") + "。" + bottomTotals())
-			arrangeMsg("保存完成！已生成新文件（原文件没动）：\n\n"+strings.Join(arrangeSavedTo, "\n"),
+			arrangeMsg("保存完成！已生成新文件（原文件没动）：\n\n"+strings.Join(arrangeSavedTo, "\n")+
+				"\n\n提醒：中间的 M30/M02 已改成 M01（可选停止，不能替代程序结束）；结尾统一 M30。"+
+				"\n上机前请核对程序头、坐标系、刀补与模态状态。",
 				"保存完成", mbOK|mbIconInfo)
 		}
 		return 0
@@ -677,30 +677,12 @@ func clearSide(side int) {
 	arrStatus(fmt.Sprintf("%s 栏已清空。%s", sideName(side), bottomTotals()))
 }
 
-func toolNumber(label string) int {
-	if strings.HasPrefix(label, "T") {
-		if n, err := strconv.Atoi(label[1:]); err == nil {
-			return n
-		}
-	}
-	return 999999
-}
-
 func sortSide(side int) {
 	if len(arrangeItems[side]) < 2 {
 		return
 	}
 	pushUndo()
-	sort.SliceStable(arrangeItems[side], func(i, j int) bool {
-		a, b := arrangeItems[side][i], arrangeItems[side][j]
-		if toolNumber(a.Label) != toolNumber(b.Label) {
-			return toolNumber(a.Label) < toolNumber(b.Label)
-		}
-		if a.SourcePath != b.SourcePath {
-			return a.SourcePath < b.SourcePath
-		}
-		return a.Start < b.Start
-	})
+	SortItemsByTool(arrangeItems[side])
 	arrangeDirty[side] = true
 	refreshArrange(side, 0)
 	arrStatus(fmt.Sprintf("%s 栏已按刀号升序（程序头在最前）。", sideName(side)))
@@ -1278,7 +1260,12 @@ func arrangeSaveSide(side int, saveAs bool) {
 		if chosen == "" {
 			return
 		}
-		outPath = chosen
+		// 两栏都有条目时自动加 _左/_右，避免两栏另存为同一文件互相覆盖
+		lp, rp := SaveAsPaths(chosen, arrangeItems[0], arrangeItems[1])
+		outPath = lp
+		if side == 1 {
+			outPath = rp
+		}
 	}
 	absOut, _ := filepath.Abs(outPath)
 	for _, it := range append(copyItems(arrangeItems[0]), arrangeItems[1]...) {

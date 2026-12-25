@@ -174,3 +174,41 @@ func TestWriteM30Handling(t *testing.T) {
 		}
 	}
 }
+
+func TestSortHeaderFirst(t *testing.T) {
+	items := []SegmentItem{
+		{Label: "T20", SourcePath: "a.nc", Start: 100},
+		{Label: "程序头", SourcePath: "a.nc", Start: 0},
+		{Label: "T01", SourcePath: "a.nc", Start: 50},
+	}
+	SortItemsByTool(items)
+	if items[0].Label != "程序头" || items[1].Label != "T01" || items[2].Label != "T20" {
+		t.Fatalf("升序应程序头在最前: %v", []string{items[0].Label, items[1].Label, items[2].Label})
+	}
+}
+
+func TestWriteM02AndCommentTail(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"结尾M02改M30", "T01 M06\nG00\nM02\n", "T01 M06\nG00\nM30\n"},
+		{"结尾M2改M30", "T01 M06\nG00\nM2\n", "T01 M06\nG00\nM30\n"},
+		{"中间M02改M01", "T01 M06\nM02\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
+		{"中间M2改M01", "T01 M06\nM2\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
+		{"M30后纯注释行不误判", "T01 M06\nM30\n(程序结束)\n;完\n", "T01 M06\nM30\n(程序结束)\n;完\n"},
+		{"M30后注释加百分号", "T01 M06\nM30\n(END)\n%\n", "T01 M06\nM30\n(END)\n%\n"},
+	}
+	for _, c := range cases {
+		p := writeTemp(t, "m.nc", c.in)
+		items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+		if err != nil {
+			t.Fatalf("%s 解析失败: %v", c.name, err)
+		}
+		out := filepath.Join(t.TempDir(), "out.nc")
+		if err := WriteSegments(items, out); err != nil {
+			t.Fatalf("%s 保存失败: %v", c.name, err)
+		}
+		got, _ := os.ReadFile(out)
+		if string(got) != c.want {
+			t.Fatalf("%s:\n得到 %q\n期望 %q", c.name, got, c.want)
+		}
+	}
+}

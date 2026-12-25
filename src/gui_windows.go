@@ -318,7 +318,7 @@ func runGUI() {
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.4.0")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.4.1")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -783,6 +783,7 @@ func onSplitDone() {
 	if res.Verified {
 		text += "\n\n已校验：分段按顺序拼回去与原文件逐字节完全一致。"
 	}
+	text += "\n\n注意：分段文件不能直接单独上机，缺少程序头、坐标系、刀补与模态状态时可能撞机；单独使用前务必核对补齐。"
 	text += "\n\n点「打开输出文件夹」就能看到文件。"
 	msgBox(text, "分割完成", mbOK|mbIconInfo)
 }

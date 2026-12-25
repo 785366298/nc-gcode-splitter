@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -116,10 +118,39 @@ func MoveItem(left, right []SegmentItem, fromSide, fromIndex, toSide, toIndex in
 	return sides[0], sides[1]
 }
 
-// findM30 找一行里真正的 M30 代码位置（注释里的不算，M300 这种不算）。
+// SortItemsByTool 按刀号升序排条目，程序头固定在最前。
+func SortItemsByTool(items []SegmentItem) {
+	num := func(label string) int {
+		if label == "程序头" {
+			return -1
+		}
+		if strings.HasPrefix(label, "T") {
+			if n, err := strconv.Atoi(label[1:]); err == nil {
+				return n
+			}
+		}
+		return 999999
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if num(items[i].Label) != num(items[j].Label) {
+			return num(items[i].Label) < num(items[j].Label)
+		}
+		if items[i].SourcePath != items[j].SourcePath {
+			return items[i].SourcePath < items[j].SourcePath
+		}
+		return items[i].Start < items[j].Start
+	})
+}
+
+type progEnd struct {
+	pos int
+	len int
+}
+
+// findProgramEnd 找一行里真正的程序结束代码位置（M30/M02/M2，注释里的不算）（注释里的不算，M300 这种不算）。
 // 返回每个 M30 的 'M' 所在字节下标。
-func findM30(line []byte) []int {
-	var pos []int
+func findProgramEnd(line []byte) []progEnd {
+	var pos []progEnd
 	depth := 0
 	for i := 0; i < len(line); i++ {
 		c := line[i]
@@ -135,17 +166,46 @@ func findM30(line []byte) []int {
 		case ';':
 			return pos
 		case 'M', 'm':
-			if i+2 < len(line) && line[i+1] == '3' && line[i+2] == '0' {
-				prevOK := i == 0 || !isLetter(line[i-1])
-				nextOK := i+3 >= len(line) || line[i+3] < '0' || line[i+3] > '9'
-				if prevOK && nextOK {
-					pos = append(pos, i)
+			if i == 0 || !isLetter(line[i-1]) {
+				if i+2 < len(line) && ((line[i+1] == '3' && line[i+2] == '0') || (line[i+1] == '0' && line[i+2] == '2')) &&
+					(i+3 >= len(line) || line[i+3] < '0' || line[i+3] > '9') {
+					pos = append(pos, progEnd{i, 3})
 					i += 2
+					continue
+				}
+				if i+1 < len(line) && line[i+1] == '2' &&
+					(i+2 >= len(line) || line[i+2] < '0' || line[i+2] > '9') {
+					pos = append(pos, progEnd{i, 2})
+					i++
 				}
 			}
 		}
 	}
 	return pos
+}
+
+// isCodeLine 去掉注释后还有没有实际代码（纯注释/空行/% 不算代码）。
+func isCodeLine(line []byte) bool {
+	depth := 0
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if depth > 0 {
+			if c == ')' {
+				depth--
+			}
+			continue
+		}
+		switch {
+		case c == '(':
+			depth++
+		case c == ';':
+			return false
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '%':
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func isLetter(c byte) bool {
@@ -226,14 +286,13 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	lastM30Ordinal := -1
 	codeAfterLastM30 := false
 	scanErr := forEachItemLine(items, func(line []byte, globalLine int64) error {
-		trimmed := strings.TrimSpace(string(line))
-		if pos := findM30(line); len(pos) > 0 {
+		if pos := findProgramEnd(line); len(pos) > 0 {
 			lastM30Line = globalLine
 			lastM30Ordinal = len(pos) - 1
 			codeAfterLastM30 = false
 			return nil
 		}
-		if trimmed != "" && trimmed != "%" && lastM30Line >= 0 {
+		if isCodeLine(line) && lastM30Line >= 0 {
 			codeAfterLastM30 = true
 		}
 		return nil
@@ -281,14 +340,19 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 		endsWithNewline = bytes.HasSuffix(line, []byte("\n"))
 		// 中间 M30 改 M01（同长度替换，其他字节不动）
 		out := line
-		if pos := findM30(line); len(pos) > 0 {
+		if pos := findProgramEnd(line); len(pos) > 0 {
 			out = append([]byte{}, line...)
-			for ord, p := range pos {
-				if !needAppendM30 && globalLine == lastM30Line && ord == lastM30Ordinal {
-					continue // 结尾的 M30 保留
+			for ord := len(pos) - 1; ord >= 0; ord-- {
+				p := pos[ord]
+				isFinal := !needAppendM30 && globalLine == lastM30Line && ord == lastM30Ordinal
+				repl := "M01"
+				if isFinal {
+					repl = "M30"
 				}
-				out[p+1] = '0'
-				out[p+2] = '1'
+				if out[p.pos] == 'm' {
+					repl = strings.ToLower(repl)
+				}
+				out = append(out[:p.pos], append([]byte(repl), out[p.pos+p.len:]...)...)
 			}
 		}
 		if strings.TrimSpace(string(line)) == "%" {
