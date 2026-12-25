@@ -28,7 +28,7 @@ def split_case(name, data: bytes, filename="sample.nc", extra=None, expect_files
     if code != 0:
         check(name, False, f"exit={code} log={log.strip()[-300:]}")
         return None
-    folders = os.listdir(out)
+    folders = [f for f in os.listdir(out) if not f.endswith('_切点清单.txt')]
     if len(folders) != 1:
         check(name, False, f"输出文件夹数={folders}")
         return None
