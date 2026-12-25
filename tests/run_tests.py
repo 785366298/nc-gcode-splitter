@@ -145,7 +145,7 @@ out = os.path.join(d, "out"); os.makedirs(out)
 t0 = time.time()
 code, log = run([src, out])
 elapsed = time.time() - t0
-folder = os.path.join(out, os.listdir(out)[0]) if code == 0 else None
+folder = os.path.join(out, [f for f in os.listdir(out) if not f.endswith('_切点清单.txt')][0]) if code == 0 else None
 files = sorted(os.listdir(folder)) if folder else []
 h = hashlib.sha256()
 for fn in files:
