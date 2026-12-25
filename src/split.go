@@ -144,12 +144,16 @@ func toolLabel(digits string) string {
 }
 
 // extractTool 从一行（已去注释、已大写）里提取刀号标签，没有返回 ""。
+var reMacroTool = regexp.MustCompile(`(^|[^A-Z])T#([0-9]+)`)
+
 func extractTool(upper []byte) string {
-	m := reTool.FindSubmatch(upper)
-	if m == nil {
-		return ""
+	if m := reTool.FindSubmatch(upper); m != nil {
+		return toolLabel(string(m[2]))
 	}
-	return toolLabel(string(m[2]))
+	if m := reMacroTool.FindSubmatch(upper); m != nil {
+		return "T#" + string(m[2]) // 宏刀号，如 T#100
+	}
+	return ""
 }
 
 var reToolComment = regexp.MustCompile(`(?i)TOOL\s*[-:#]?\s*0*[0-9]+`)
@@ -325,6 +329,7 @@ type boundary struct {
 	label string
 	name  string // 刀名（来自刀具注释行）
 	line  int    // 起始行号（1 起）
+	raw   string // 原始换刀行（切点清单用）
 }
 
 func Split(opts Options) (*Result, error) {
@@ -400,11 +405,13 @@ func Split(opts Options) (*Result, error) {
 		name       string
 		seq        int
 		lines      int
+		startLine  int
+		raw        string
 	}
 	var segs []seg
 	first := bounds[0]
 	if first.start > 0 && opts.HeaderMode == HeaderSeparate {
-		segs = append(segs, seg{start: 0, end: first.start, label: "程序头", seq: 0, lines: first.line - 1})
+		segs = append(segs, seg{start: 0, end: first.start, label: "程序头", seq: 0, lines: first.line - 1, startLine: 1})
 	}
 	for i, b := range bounds {
 		end := size
@@ -419,7 +426,7 @@ func Split(opts Options) (*Result, error) {
 			start = 0
 			startLine = 1
 		}
-		segs = append(segs, seg{start: start, end: end, label: b.label, name: b.name, seq: i + 1, lines: endLine - startLine + 1})
+		segs = append(segs, seg{start: start, end: end, label: b.label, name: b.name, seq: i + 1, lines: endLine - startLine + 1, startLine: startLine, raw: b.raw})
 	}
 
 	// 生成文件名（重名自动加 _2、_3，不会互相覆盖丢段）
@@ -473,6 +480,20 @@ func Split(opts Options) (*Result, error) {
 		}
 		used[strings.ToLower(name)] = true
 		names[i] = name
+	}
+
+	// 切点清单打进日志，生成前可核对每个切点
+	opts.logf("切点清单（共 %d 段，含程序头）：", len(segs))
+	for i, sg := range segs {
+		desc := sg.label
+		if sg.name != "" {
+			desc += " " + sg.name
+		}
+		if sg.raw != "" {
+			opts.logf("  第 %d 段 %s（%s，%d 行，起始第 %d 行，换刀行：%s）", i+1, names[i], desc, sg.lines, sg.startLine, sg.raw)
+		} else {
+			opts.logf("  第 %d 段 %s（%s，%d 行，起始第 %d 行）", i+1, names[i], desc, sg.lines, sg.startLine)
+		}
 	}
 
 	// ---------- 准备输出文件夹 ----------
@@ -576,9 +597,50 @@ func Split(opts Options) (*Result, error) {
 		result.Verified = true
 		opts.logf("校验通过：分段按顺序拼回去，与原文件逐字节完全一致，没有丢、没有乱序。")
 	}
+	// 写切点清单文件（不动任何 NC 字节）
+	if err := func() error {
+		h := sha256.New()
+		f, err := os.Open(opts.InputPath)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(h, f); err != nil {
+			f.Close()
+			return err
+		}
+		f.Close()
+		var b strings.Builder
+		fmt.Fprintf(&b, "切点清单\n原文件：%s\n原文件 SHA-256：%x\n总行数：%d\n分段数：%d（含程序头）\n\n",
+			opts.InputPath, h.Sum(nil), totalLines, len(segs))
+		for i, sg := range segs {
+			desc := sg.label
+			if sg.name != "" {
+				desc += " " + sg.name
+			}
+			fmt.Fprintf(&b, "第 %d 段 %s（%s，%d 行，起始第 %d 行", i+1, names[i], desc, sg.lines, sg.startLine)
+			if sg.raw != "" {
+				fmt.Fprintf(&b, "，换刀行：%s", sg.raw)
+			}
+			b.WriteString("）\n")
+		}
+		return os.WriteFile(filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_切点清单.txt"), []byte(b.String()), 0o644)
+	}(); err != nil {
+		opts.logf("切点清单没写成（不影响分段文件）：%v", err)
+	} else {
+		opts.logf("切点清单已写到输出文件夹旁边：%s", filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_切点清单.txt"))
+	}
 	doneWork = totalWork
 	report()
 	return result, nil
+}
+
+// displayLine 把一行原文转成可读文本（切点清单用，GBK 自动解码，截断长行）。
+func displayLine(line []byte) string {
+	t := strings.TrimSpace(decodeText(line))
+	if r := []rune(t); len(r) > 120 {
+		t = string(r[:120]) + "…"
+	}
+	return t
 }
 
 // scan 第一遍扫描：返回分段点列表和总行数。流式逐行读，内存只占一行。
@@ -660,7 +722,7 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 					label = pendingLabel
 				}
 			}
-			bounds = append(bounds, boundary{start: start, label: label, name: name, line: startLine})
+			bounds = append(bounds, boundary{start: start, label: label, name: name, line: startLine, raw: displayLine(lineBuf)})
 			pendingStart = -1
 			pendingLabel = ""
 			resetComment()

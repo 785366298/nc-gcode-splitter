@@ -456,6 +456,7 @@ func SaveAsPaths(chosen string, left, right []SegmentItem) (leftPath, rightPath 
 	if len(left) > 0 && len(right) > 0 {
 		ext := filepath.Ext(chosen)
 		stem := strings.TrimSuffix(chosen, ext)
+		stem = strings.TrimSuffix(strings.TrimSuffix(stem, "_左"), "_右")
 		return stem + "_左" + ext, stem + "_右" + ext
 	}
 	if len(left) > 0 {
