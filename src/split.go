@@ -262,7 +262,7 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 			return true, toolLabel(string(tm[2])), false, ""
 		}
 	case PresetKeyword:
-		if bytes.Contains(stripped, m.keyword) {
+		if bytes.Contains(upperASCII(line), m.keyword) { // 自定义关键词按原文匹配，注释标记也算（用户自定）
 			label := extractTool(stripped)
 			if label == "" {
 				label = "分段"
@@ -270,12 +270,12 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 			return true, label, false, ""
 		}
 	case PresetRegex:
-		if loc := m.regex.FindSubmatchIndex(stripped); loc != nil {
+		if loc := m.regex.FindSubmatchIndex(line); loc != nil { // 自定义正则按原文匹配，支持 ;TOOL=7 这类注释标记
 			label := ""
 			// 支持命名组 (?P<tool>...) 指定刀号
 			for i, name := range m.regex.SubexpNames() {
 				if name == "tool" && loc[2*i] >= 0 {
-					v := strings.TrimSpace(string(stripped[loc[2*i]:loc[2*i+1]]))
+					v := strings.TrimSpace(string(line[loc[2*i]:loc[2*i+1]]))
 					if v != "" {
 						if _, err := strconv.Atoi(v); err == nil {
 							label = toolLabel(v)
