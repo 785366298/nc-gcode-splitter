@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -64,7 +65,7 @@ func TestMoveAndWriteReordered(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(out)
-	want := "T24 M06\nG00 X2\nM01\n" + sampleB // 中间 M30 改 M01
+	want := "T24 M06\nG00 X2\nM01\nT01 M06\nG00 X9\nM30\n%\n" // 中间 M30 改 M01，中间 %/O 号剔除，结尾 M30+%
 	if string(got) != want {
 		t.Fatalf("右列表保存内容不对:\n%q\n期望:\n%q", got, want)
 	}
@@ -74,7 +75,7 @@ func TestMoveAndWriteReordered(t *testing.T) {
 		t.Fatal(err)
 	}
 	got2, _ := os.ReadFile(out2)
-	want2 := "(中刀 TOOL - 20)\nT20 M06\nG00 X1\n" + "%\nO1\n" + "M30\n" // 结尾没 M30 自动补
+	want2 := "(中刀 TOOL - 20)\nT20 M06\nG00 X1\nM30\n%\n" // %/O 号剔除，结尾补 M30+%
 	if string(got2) != want2 {
 		t.Fatalf("左列表保存内容不对:\n%q\n期望:\n%q", got2, want2)
 	}
@@ -210,5 +211,55 @@ func TestWriteM02AndCommentTail(t *testing.T) {
 		if string(got) != c.want {
 			t.Fatalf("%s:\n得到 %q\n期望 %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestWriteAuditFixes(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"中间M99改M01", "T01 M06\nM99\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
+		{"M30同行尾随代码", "T01 M06\nM30 G00 X100\n", "T01 M06\nM01 G00 X100\nM30\n"},
+		{"中间百分号O号剔除", "%\nO1\nT01 M06\nM30\n%\nO2\nT02 M06\nM30\n%\n",
+			"T01 M06\nM01\nT02 M06\nM30\n%\n"},
+	}
+	for _, c := range cases {
+		p := writeTemp(t, "m.nc", c.in)
+		items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+		if err != nil {
+			t.Fatalf("%s 解析失败: %v", c.name, err)
+		}
+		out := filepath.Join(t.TempDir(), "out.nc")
+		if err := WriteSegments(items, out); err != nil {
+			t.Fatalf("%s 保存失败: %v", c.name, err)
+		}
+		got, _ := os.ReadFile(out)
+		if string(got) != c.want {
+			t.Fatalf("%s:\n得到 %q\n期望 %q", c.name, got, c.want)
+		}
+	}
+	// 段尾无换行重排到中间不粘行
+	p := writeTemp(t, "n.nc", "T01 M06\nG00 X1\nT02 M06\nG00 X2")
+	items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items[0], items[1] = items[1], items[0]
+	out := filepath.Join(t.TempDir(), "out.nc")
+	if err := WriteSegments(items, out); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(out)
+	if string(got) != "T02 M06\nG00 X2\nT01 M06\nG00 X1\nM30\n" {
+		t.Fatalf("段间应补换行不粘行: %q", got)
+	}
+	// 来源同大小改动被哈希检出
+	p2 := writeTemp(t, "h.nc", "T01 M06\nG00 X1\nM30\n")
+	items2, _ := ParseSegments(p2, PresetToolChange, "", true, HeaderSeparate)
+	os.WriteFile(p2, []byte("T01 M06\nG00 X9\nM30\n"), 0o644)
+	if err := WriteSegments(items2, filepath.Join(t.TempDir(), "o.nc")); err == nil {
+		t.Fatal("同大小改动应被检出拒绝保存")
+	}
+	// 覆盖检查大小写不敏感
+	if err := WriteSegments(items2, strings.ToUpper(p2)); err == nil {
+		t.Fatal("大小写不同路径覆盖原文件应被拒绝")
 	}
 }

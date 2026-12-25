@@ -167,7 +167,11 @@ var (
 )
 
 func u16(s string) *uint16 {
-	p, _ := syscall.UTF16PtrFromString(s)
+	s = strings.ReplaceAll(s, "\x00", " ") // 含 NUL 会让 UTF16PtrFromString 失败返回 nil
+	p, err := syscall.UTF16PtrFromString(s)
+	if err != nil || p == nil {
+		p, _ = syscall.UTF16PtrFromString("")
+	}
 	return p
 }
 func u16ptr(p *uint16) uintptr { return uintptr(unsafe.Pointer(p)) }
@@ -267,9 +271,11 @@ func runGUI() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	// DPI 感知（高分屏不模糊），老系统不支持就忽略
-	procSetProcessDpiAwareCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-	procCoInitializeEx.Call(0, 2)               // COINIT_APARTMENTTHREADED
+	// DPI 感知（高分屏不模糊），老系统没有这个 API 就跳过（直接 Call 缺失的 LazyDLL 会 panic）
+	if procSetProcessDpiAwareCtx.Find() == nil {
+		procSetProcessDpiAwareCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+	}
+	procCoInitializeEx.Call(0, 2) // COINIT_APARTMENTTHREADED
 
 	// 通用控件（进度条等）
 	type initCC struct {
@@ -312,14 +318,14 @@ func runGUI() {
 		return
 	}
 
-	// 客户区 780x664，换算成窗口大小
+	// 客户区 780x736，换算成窗口大小
 	rc := rect{0, 0, int32(sc(780)), int32(sc(736))}
 	procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), wsOverlappedWindow, 0, wsExAcceptFiles)
 	winW := int(rc.right - rc.left)
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.6.1")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.7.0")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -509,6 +515,11 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
 		}
 		return 0
 	case wmDropFiles:
+		if running {
+			procDragFinish.Call(wParam)
+			setStatus("正在分割中，拖入的文件已忽略，等这次分割完成再拖。")
+			return 0
+		}
 		buf := make([]uint16, 1024)
 		n, _, _ := procDragQueryFileW.Call(wParam, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 		procDragFinish.Call(wParam)
@@ -540,7 +551,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
 		}
 	case wmClose:
 		if running {
-			if msgBox("正在分割中，确定要退出吗？\n退出后这次分割会中断，已写好的分段会留在输出文件夹里。",
+			if msgBox("正在分割中，确定要退出吗？\n退出后这次分割会中断，已写好的分段会留在输出文件夹里，正在写的临时文件（.分割中-*.tmp）也可能残留，可手动删除。",
 				"G代码分割工具", mbYesNo|mbIconQuest) != idYes {
 				return 0
 			}
@@ -672,7 +683,7 @@ func pickFolder() string {
 func setControlsEnabled(on bool) {
 	for _, id := range []int{idInputEdit, idInputBrowse, idOutputEdit, idOutputBrowse,
 		idPresetCombo, idHeaderCombo, idFolderEdit, idTemplateEdit,
-		idClearCheck, idVerifyCheck, idToolCommentCheck, idStartBtn} {
+		idClearCheck, idVerifyCheck, idToolCommentCheck, idWrapCheck, idArrangeBtn, idStartBtn} {
 		enable(controls[id], on)
 	}
 	if on {
@@ -720,6 +731,18 @@ func startSplit() {
 		msgBox("还没有选择输出位置。\n点输出位置右边的「浏览」选一个文件夹。", "还差一步", mbOK|mbIconWarning)
 		return
 	}
+	if (preset == PresetKeyword || preset == PresetRegex) && opts.Custom == "" {
+		what := "关键词"
+		if preset == PresetRegex {
+			what = "正则表达式"
+		}
+		msgBox("你选了自定义规则，但"+what+"还没填。\n在分段规则右边的框里填上再开始。", "还差一步", mbOK|mbIconWarning)
+		return
+	}
+	if ResolveFolderName(opts.FolderName, input) == "" {
+		msgBox("输出文件夹名是空的或全是不能用的符号，请换个名字（默认 {原名}_分割）。", "还差一步", mbOK|mbIconWarning)
+		return
+	}
 	if opts.WrapSafe {
 		if msgBox("已勾选单刀可上机包装版。每段会另存到输出旁的「原名_可上机」文件夹，插入内容：\n\n"+
 			"开头：% / O9xxx 程序号 / 原程序头（去 % 和 O 号）/ 段首没换刀时补 T刀号 M06 / 换刀后补 G43 H刀补\n"+
@@ -728,14 +751,6 @@ func startSplit() {
 			"上机前必须核对并空运行。确定继续吗？", "包装版确认", mbYesNo|mbIconQuest) != idYes {
 			return
 		}
-	}
-	if (preset == PresetKeyword || preset == PresetRegex) && opts.Custom == "" {
-		what := "关键词"
-		if preset == PresetRegex {
-			what = "正则表达式"
-		}
-		msgBox("你选了自定义规则，但"+what+"还没填。\n在分段规则右边的框里填上再开始。", "还差一步", mbOK|mbIconWarning)
-		return
 	}
 	// 输出文件夹已存在时，覆盖/清空前明确确认
 	outFolder := filepath.Join(output, ResolveFolderName(opts.FolderName, input))
@@ -781,6 +796,10 @@ func onSplitDone() {
 	running = false
 	setControlsEnabled(true)
 	if doneErr != nil {
+		if doneResult != nil && doneResult.OutFolder != "" {
+			lastFolder = doneResult.OutFolder
+			enable(controls[idOpenBtn], true)
+		}
 		setStatus("分割失败，看弹窗和下面的日志。")
 		appendLog("失败：" + doneErr.Error())
 		msgBox(doneErr.Error(), "分割失败", mbOK|mbIconError)

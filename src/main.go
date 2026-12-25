@@ -32,7 +32,21 @@ func runCLI(args []string) int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
 		return 2
+	}
+	if *preset < PresetToolChange || *preset > PresetRegex {
+		fmt.Fprintln(os.Stderr, "失败: -preset 只能是 0 到 4（0=T刀号+M06 1=T行 2=只认M06 3=关键词 4=正则）")
+		return 2
+	}
+	if *header != HeaderSeparate && *header != HeaderMerge {
+		fmt.Fprintln(os.Stderr, "失败: -header 只能是 0（单独一段）或 1（并入第一段）")
+		return 2
+	}
+	if *wrap {
+		fmt.Fprintln(os.Stderr, "警告: 已开启单刀可上机包装版。包装版带原程序头、补程序号/O9xxx、换刀后补 G43 刀补，程序号可能与机床已有程序重号，刀补号按刀号假设。上机前必须逐个核对并空运行，确认无误再加工！")
 	}
 	if fs.NArg() != 2 {
 		fs.Usage()

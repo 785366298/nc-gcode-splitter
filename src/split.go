@@ -205,6 +205,9 @@ type matcher struct {
 }
 
 func newMatcher(preset int, custom string, toolComment bool) (*matcher, error) {
+	if preset < PresetToolChange || preset > PresetRegex {
+		return nil, fmt.Errorf("分段规则不对：%d", preset)
+	}
 	m := &matcher{preset: preset, toolComment: toolComment}
 	switch preset {
 	case PresetKeyword:
@@ -259,7 +262,7 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 			return true, toolLabel(string(tm[2])), false, ""
 		}
 	case PresetKeyword:
-		if bytes.Contains(upperASCII(line), m.keyword) {
+		if bytes.Contains(stripped, m.keyword) {
 			label := extractTool(stripped)
 			if label == "" {
 				label = "分段"
@@ -267,12 +270,12 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 			return true, label, false, ""
 		}
 	case PresetRegex:
-		if loc := m.regex.FindSubmatchIndex(line); loc != nil {
+		if loc := m.regex.FindSubmatchIndex(stripped); loc != nil {
 			label := ""
 			// 支持命名组 (?P<tool>...) 指定刀号
 			for i, name := range m.regex.SubexpNames() {
 				if name == "tool" && loc[2*i] >= 0 {
-					v := strings.TrimSpace(string(line[loc[2*i]:loc[2*i+1]]))
+					v := strings.TrimSpace(string(stripped[loc[2*i]:loc[2*i+1]]))
 					if v != "" {
 						if _, err := strconv.Atoi(v); err == nil {
 							label = toolLabel(v)
@@ -304,6 +307,11 @@ var illegalNameChars = strings.NewReplacer(
 func sanitizeName(s string) string {
 	s = illegalNameChars.Replace(s)
 	s = strings.Trim(s, " .")
+	upper := strings.ToUpper(s)
+	if upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
+		(len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) && upper[3] >= '1' && upper[3] <= '9') {
+		s += "_"
+	}
 	return s
 }
 
@@ -408,6 +416,7 @@ func Split(opts Options) (*Result, error) {
 		lines      int
 		startLine  int
 		raw        string
+		rawStart   int64 // 换刀行起始（程序头并入时与 start 不同）
 	}
 	var segs []seg
 	first := bounds[0]
@@ -427,7 +436,7 @@ func Split(opts Options) (*Result, error) {
 			start = 0
 			startLine = 1
 		}
-		segs = append(segs, seg{start: start, end: end, label: b.label, name: b.name, seq: i + 1, lines: endLine - startLine + 1, startLine: startLine, raw: b.raw})
+		segs = append(segs, seg{start: start, end: end, label: b.label, name: b.name, seq: i + 1, lines: endLine - startLine + 1, startLine: startLine, raw: b.raw, rawStart: b.start})
 	}
 
 	// 生成文件名（重名自动加 _2、_3，不会互相覆盖丢段）
@@ -621,7 +630,7 @@ func Split(opts Options) (*Result, error) {
 				}
 				outPath = filepath.Join(wrapDir, strings.TrimSuffix(wrapName, ext)+"_"+strconv.Itoa(k)+ext)
 			}
-			generated, reason, err := writeWrappedSegment(opts.InputPath, 0, headerEnd, sg.start, sg.end, sg.label, sg.seq, names[i], outPath)
+			generated, reason, err := writeWrappedSegment(opts.InputPath, 0, headerEnd, sg.rawStart, sg.end, sg.label, sg.seq, names[i], outPath)
 			switch {
 			case err != nil:
 				opts.logf("包装版 %s 没生成（原分段不受影响）：%v", wrapName, err)
@@ -940,7 +949,7 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 				}
 			}
 		}
-		if m.preset == PresetToolChange && isPure {
+		if (m.preset == PresetToolChange || m.preset == PresetM06Only) && isPure {
 			if pendingStart < 0 {
 				pendingStart = offset
 				pendingLine = lineNo
@@ -954,7 +963,7 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 				start, startLine = commentStart, commentLine
 				name = commentName
 			}
-			if m.preset == PresetToolChange && pendingStart >= 0 {
+			if (m.preset == PresetToolChange || m.preset == PresetM06Only) && pendingStart >= 0 {
 				if pendingStart < start {
 					start, startLine = pendingStart, pendingLine
 				}
