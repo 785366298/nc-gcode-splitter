@@ -79,7 +79,7 @@ func TestWrapSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := string(wrapped)
-	for _, want := range []string{"%\nO9001\n", "G90 G55 G17 G40 G49 G80 G20", "T20 M06\nG43 H20", "M01\n", "M05\nG91 G28 Z0\nG90\nM30\n%\n"} {
+	for _, want := range []string{"%\nO9001\n", "G90 G55 G17 G40 G49 G80 G20", "T20 M06\nG43 H20", "M01\n", "G40 G49\nM05\nG91 G28 Z0\nG90\nM30\n%\n"} {
 		if !strings.Contains(w, want) {
 			t.Fatalf("包装版缺 %q:\n%s", want, w)
 		}

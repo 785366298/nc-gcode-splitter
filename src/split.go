@@ -864,7 +864,7 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 			g43Inserted = true
 		}
 	}
-	for _, f := range []string{"M05", "G91 G28 Z0", "G90", "M30", "%"} {
+	for _, f := range []string{"G40 G49", "M05", "G91 G28 Z0", "G90", "M30", "%"} {
 		if err := writeLine(f); err != nil {
 			return fail(err)
 		}

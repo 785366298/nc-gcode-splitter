@@ -182,14 +182,14 @@ func arrangeCallback() uintptr {
 
 func listCallback() uintptr {
 	if listBoxProcCb == 0 {
-		listBoxProcCb = listCallback()
+		listBoxProcCb = syscall.NewCallback(listBoxProc)
 	}
 	return listBoxProcCb
 }
 
 func codeViewCallback() uintptr {
 	if codeViewProcCb == 0 {
-		codeViewProcCb = codeViewCallback()
+		codeViewProcCb = syscall.NewCallback(codeViewProc)
 	}
 	return codeViewProcCb
 }
@@ -335,7 +335,7 @@ func buildArrangeControls() {
 		listStyle := uintptr(wsChild | wsVisible | wsTabStop | wsVScroll | lbsNotify | lbsHasStrings | lbsNoIntegralH | lbsExtendedSel)
 		lb := arrControl("LISTBOX", "", listStyle, wsExClientEdge, x, 132, 500, 520, ctrlID(side, kindList), font)
 		procDragAcceptFiles.Call(lb, 1)
-		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), syscall.NewCallback(listBoxProc))
+		old, _, _ := procSetWindowLongPtrW.Call(lb, ^uintptr(3), listCallback())
 		oldListProc[lb] = old
 		// 栏脚：选中信息 + 保存/另存为
 		arrControl("STATIC", "未选择刀具段", wsChild|wsVisible, 0, x, 668, 180, 20, ctrlID(side, kindFooter), fontHint)
@@ -658,6 +658,34 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 		if handleArrangeKey(wParam) {
 			return 0
 		}
+	case wmArrangeDone:
+		arrangeSaving = false
+		if arrangeSaveErr != nil {
+			refreshArrange(-1, -1)
+			arrStatus("保存失败，看弹窗说明。")
+			arrangeMsg(arrangeSaveErr.Error(), "保存失败", mbOK|mbIconError)
+		} else {
+			arrangeDirty[savingSide] = false
+			refreshArrange(-1, -1)
+			arrStatus("保存完成：" + strings.Join(arrangeSavedTo, "；") + "。" + bottomTotals())
+			arrangeMsg("保存完成！已生成新文件（原文件没动）：\n\n"+strings.Join(arrangeSavedTo, "\n")+
+				"\n\n提醒：中间的 M30/M02 已改成 M01（可选停止，不能替代程序结束）；结尾统一 M30。"+
+				"\n上机前请核对程序头、坐标系、刀补与模态状态。",
+				"保存完成", mbOK|mbIconInfo)
+		}
+		return 0
+	case wmCtlColorStatic:
+		procSetBkMode.Call(wParam, 1) // TRANSPARENT
+		if hintHwnds[lParam] {
+			procSetTextColor.Call(wParam, 0x00707070)
+		}
+		brush, _, _ := procGetSysColorBrush.Call(5)
+		return brush
+	case wmClose:
+		if arrangeSaving {
+			arrangeMsg("正在保存，保存完成前不能关窗口。", "请稍等", mbOK|mbIconWarning)
+			return 0
+		}
 		procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
@@ -675,6 +703,7 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 		}
 		arrangeFonts = nil
 		arrangeFont = 0
+		arrangeSaving = false
 		dragPotential = false
 		dragging = false
 		boxSelecting = false
@@ -828,7 +857,7 @@ func openCodeView(title, text string) {
 	className := u16("NCSplitCodeView")
 	wc := wndClassEx{
 		cbSize:        uint32(unsafe.Sizeof(wndClassEx{})),
-		lpfnWndProc:   syscall.NewCallback(codeViewProc),
+		lpfnWndProc:   codeViewCallback(),
 		hInstance:     hInst,
 		hCursor:       cursor,
 		hbrBackground: bgBrush,

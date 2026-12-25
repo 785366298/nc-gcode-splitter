@@ -151,7 +151,6 @@ func SortItemsByTool(items []SegmentItem) {
 	for i, it := range items {
 		nums[i] = num(it.Label)
 	}
-	_ = nums
 	type tagged struct {
 		it  SegmentItem
 		num int
@@ -165,8 +164,6 @@ func SortItemsByTool(items []SegmentItem) {
 			return tags[i].num < tags[j].num
 		}
 		a, b := tags[i].it, tags[j].it
-		_ = a
-		_ = b
 		if a.SourcePath != b.SourcePath {
 			return a.SourcePath < b.SourcePath
 		}
@@ -313,7 +310,7 @@ func forEachItemLine(items []SegmentItem, fn func(line []byte, globalLine int64,
 	return nil
 }
 
-var reONumberLine = regexp.MustCompile(`^O[0-9]+([^0-9]|$)`)
+var reONumberLine = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+([^0-9]|$)`)
 
 func isPercentOrONumber(line []byte) bool {
 	trimmed := strings.TrimSpace(string(line))
@@ -356,15 +353,27 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	codeAfter := false
 	sawPercent := false
 	sawCode := false
+	sawM99 := false
+	firstONumber := ""
+	detectedEol := []byte("\r\n")
 	scanErr := forEachItemLine(items, func(line []byte, globalLine int64, _ int) error {
+		if bytes.HasSuffix(line, []byte("\n")) && !bytes.HasSuffix(line, []byte("\r\n")) {
+			detectedEol = []byte("\n")
+		}
 		if strings.TrimSpace(string(line)) == "%" {
 			sawPercent = true
 		}
 		if isPercentOrONumber(line) {
+			if firstONumber == "" && strings.TrimSpace(string(line)) != "%" {
+				firstONumber = strings.TrimSpace(string(line))
+			}
 			return nil
 		}
 		if isCodeLine(line) {
 			sawCode = true
+		}
+		if bytes.Contains(upperASCII(stripComments(line)), []byte("M99")) {
+			sawM99 = true
 		}
 		if pos := findProgramEnd(line); len(pos) > 0 {
 			lastEndLine = globalLine
@@ -382,6 +391,9 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	})
 	if scanErr != nil {
 		return scanErr
+	}
+	if sawM99 {
+		return fmt.Errorf("选中的分段里有 M99（子程序返回）。M99 改成 M01 会让子程序体顺延执行，有撞机风险，已停止保存。\n请确认这是主程序，或把 M99 段单独处理后再保存。")
 	}
 	if !sawCode {
 		return fmt.Errorf("选中的分段里没有实际代码（只有 %% 或空行），没有保存。")
@@ -405,12 +417,33 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 		written += int64(n)
 		return err
 	}
-	eol := []byte("\r\n")
+	eol := detectedEol
 	endsWithNewline := true
 	prevItem := -1
+	headerWritten := false
+	writeHeader := func() error {
+		if headerWritten {
+			return nil
+		}
+		headerWritten = true
+		if sawPercent {
+			if err := write(append([]byte("%"), eol...)); err != nil {
+				return err
+			}
+		}
+		if firstONumber != "" {
+			if err := write(append([]byte(firstONumber), eol...)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	writeErr := forEachItemLine(items, func(line []byte, globalLine int64, itemIndex int) error {
 		if isPercentOrONumber(line) {
-			return nil // 中间 %/O 号剔除
+			return nil // 中间 %/O 号剔除（开头已补回首个）
+		}
+		if err := writeHeader(); err != nil {
+			return err
 		}
 		if bytes.HasSuffix(line, []byte("\r\n")) {
 			eol = []byte("\r\n")

@@ -65,7 +65,7 @@ func TestMoveAndWriteReordered(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(out)
-	want := "T24 M06\nG00 X2\nM01\nT01 M06\nG00 X9\nM30\n%\n" // 中间 M30 改 M01，中间 %/O 号剔除，结尾 M30+%
+	want := "%\nO2\nT24 M06\nG00 X2\nM01\nT01 M06\nG00 X9\nM30\n%\n" // 开头保留 %/首个O号，中间剔除，结尾 M30+%
 	if string(got) != want {
 		t.Fatalf("右列表保存内容不对:\n%q\n期望:\n%q", got, want)
 	}
@@ -75,7 +75,7 @@ func TestMoveAndWriteReordered(t *testing.T) {
 		t.Fatal(err)
 	}
 	got2, _ := os.ReadFile(out2)
-	want2 := "(中刀 TOOL - 20)\nT20 M06\nG00 X1\nM30\n%\n" // %/O 号剔除，结尾补 M30+%
+	want2 := "%\nO1\n(中刀 TOOL - 20)\nT20 M06\nG00 X1\nM30\n%\n" // 开头保留 %/O号，结尾补 M30+%
 	if string(got2) != want2 {
 		t.Fatalf("左列表保存内容不对:\n%q\n期望:\n%q", got2, want2)
 	}
@@ -144,10 +144,8 @@ func TestWriteM30Handling(t *testing.T) {
 			"T01 M06\nG00\nM01\nT02 M06\nG01\nM30\n"},
 		{"结尾没M30自动补", "T01 M06\nG00\nM05\n",
 			"T01 M06\nG00\nM05\nM30\n"},
-		{"M30后有百分号保留", "T01 M06\nM30\n%\n",
-			"T01 M06\nM30\n%\n"},
-		{"没M30且百分号结尾补在百分号前", "T01 M06\nG00\n%\n",
-			"T01 M06\nG00\nM30\n%\n"},
+		{"M30后有百分号保留", "T01 M06\nM30\n%\n", "%\nT01 M06\nM30\n%\n"},
+		{"没M30且百分号结尾补在百分号前", "T01 M06\nG00\n%\n", "%\nT01 M06\nG00\nM30\n%\n"},
 		{"M30后还有代码则改M01并结尾补", "T01 M06\nM30\nG00 X1\n",
 			"T01 M06\nM01\nG00 X1\nM30\n"},
 		{"注释里的M30不动", "T01 M06\n(M30 注释)\nG00 ;M30\nM30\n",
@@ -195,7 +193,7 @@ func TestWriteM02AndCommentTail(t *testing.T) {
 		{"中间M02改M01", "T01 M06\nM02\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
 		{"中间M2改M01", "T01 M06\nM2\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
 		{"M30后纯注释行不误判", "T01 M06\nM30\n(程序结束)\n;完\n", "T01 M06\nM30\n(程序结束)\n;完\n"},
-		{"M30后注释加百分号", "T01 M06\nM30\n(END)\n%\n", "T01 M06\nM30\n(END)\n%\n"},
+		{"M30后注释加百分号", "T01 M06\nM30\n(END)\n%\n", "%\nT01 M06\nM30\n(END)\n%\n"},
 	}
 	for _, c := range cases {
 		p := writeTemp(t, "m.nc", c.in)
@@ -216,10 +214,10 @@ func TestWriteM02AndCommentTail(t *testing.T) {
 
 func TestWriteAuditFixes(t *testing.T) {
 	cases := []struct{ name, in, want string }{
-		{"中间M99改M01", "T01 M06\nM99\nT02 M06\nM30\n", "T01 M06\nM01\nT02 M06\nM30\n"},
+
 		{"M30同行尾随代码", "T01 M06\nM30 G00 X100\n", "T01 M06\nM01 G00 X100\nM30\n"},
-		{"中间百分号O号剔除", "%\nO1\nT01 M06\nM30\n%\nO2\nT02 M06\nM30\n%\n",
-			"T01 M06\nM01\nT02 M06\nM30\n%\n"},
+		{"中间百分号O号剔除开头保留", "%\nO1\nT01 M06\nM30\n%\nO2\nT02 M06\nM30\n%\n",
+			"%\nO1\nT01 M06\nM01\nT02 M06\nM30\n%\n"},
 	}
 	for _, c := range cases {
 		p := writeTemp(t, "m.nc", c.in)
@@ -257,6 +255,12 @@ func TestWriteAuditFixes(t *testing.T) {
 	os.WriteFile(p2, []byte("T01 M06\nG00 X9\nM30\n"), 0o644)
 	if err := WriteSegments(items2, filepath.Join(t.TempDir(), "o.nc")); err == nil {
 		t.Fatal("同大小改动应被检出拒绝保存")
+	}
+	// M99 子程序拒绝保存
+	pm := writeTemp(t, "sub.nc", "T01 M06\nG00\nM99\n")
+	itemsM, _ := ParseSegments(pm, PresetToolChange, "", true, HeaderSeparate)
+	if err := WriteSegments(itemsM, filepath.Join(t.TempDir(), "o.nc")); err == nil {
+		t.Fatal("含 M99 应拒绝保存并警告")
 	}
 	// 覆盖检查大小写不敏感
 	if err := WriteSegments(items2, strings.ToUpper(p2)); err == nil {
