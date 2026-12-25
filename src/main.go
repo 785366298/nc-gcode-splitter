@@ -25,6 +25,7 @@ func runCLI(args []string) int {
 	toolComment := fs.Bool("toolcomment", true, "换刀行前的刀具注释行归新段，刀名进文件名")
 	clearFolder := fs.Bool("clear", false, "分割前清空输出文件夹里的旧文件")
 	verify := fs.Bool("verify", true, "分割后校验拼回一致")
+	wrap := fs.Bool("wrap", false, "另存单刀可上机包装版（默认关）")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "用法: G代码分割工具.exe [选项] <NC文件> <输出位置>")
 		fmt.Fprintln(os.Stderr, "不带参数直接双击 = 打开图形界面。选项:")
@@ -48,6 +49,7 @@ func runCLI(args []string) int {
 		ToolComment:  *toolComment,
 		ClearFolder:  *clearFolder,
 		Verify:       *verify,
+		WrapSafe:     *wrap,
 		Log:          func(s string) { fmt.Println(s) },
 	}
 	res, err := Split(opts)

@@ -51,3 +51,40 @@ func TestSaveAsPathsNoDoubleSuffix(t *testing.T) {
 		t.Fatalf("不应拼出 _左_左: %s %s", l, r)
 	}
 }
+
+func TestWrapSafe(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "prog.nc")
+	content := "%\nO1000\nT20 M06\nG00 X1\nM30\n%\n"
+	os.WriteFile(src, []byte(content), 0o644)
+	// 默认关：不生成包装版
+	res, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(res.OutFolder, "001_T20_可上机.nc")); !os.IsNotExist(err) {
+		t.Fatal("默认关时不应生成包装版")
+	}
+	// 勾选：生成包装版，原分段字节不变
+	res, err = Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true, WrapSafe: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, _ := os.ReadFile(filepath.Join(res.OutFolder, "001_T20.nc"))
+	if string(seg) != "T20 M06\nG00 X1\nM30\n%\n" {
+		t.Fatalf("原分段被改动: %q", seg)
+	}
+	wrapped, err := os.ReadFile(filepath.Join(res.OutFolder, "001_T20_可上机.nc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := string(wrapped)
+	for _, want := range []string{"%\nO9001\n", "G90 G54 G17 G40 G49 G80 G21", "G43 H20", "T20 M06", "M01\n", "M05\nG91 G28 Z0\nG90\nM30\n%\n"} {
+		if !strings.Contains(w, want) {
+			t.Fatalf("包装版缺 %q:\n%s", want, w)
+		}
+	}
+	if strings.Count(w, "M30") != 1 {
+		t.Fatalf("包装版应只有一个结尾 M30:\n%s", w)
+	}
+}

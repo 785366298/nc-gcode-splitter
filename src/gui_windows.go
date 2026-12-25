@@ -140,6 +140,7 @@ const (
 	idTemplateEdit
 	idClearCheck
 	idVerifyCheck
+	idWrapCheck
 	idToolCommentCheck
 	idStartBtn
 	idOpenBtn
@@ -318,7 +319,7 @@ func runGUI() {
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.5.0")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.6.0")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -424,6 +425,8 @@ func buildControls() {
 	sendMsg(controls[idVerifyCheck], bmSetCheck, 1, 0)
 	createControl("BUTTON", "分割前清空输出文件夹旧文件",
 		wsChild|wsVisible|wsTabStop|bsAutoCheckBox, 0, 16, 416, 420, 22, idClearCheck, font)
+	createControl("BUTTON", "另存单刀可上机包装版（默认关）",
+		wsChild|wsVisible|wsTabStop|bsAutoCheckBox, 0, 444, 416, 320, 22, idWrapCheck, font)
 
 	// 分段排序/合并入口
 	createControl("BUTTON", "分段排序 / 合并…", wsChild|wsVisible|wsTabStop|bsPushButton, 0, 16, 448, 180, 36, idArrangeBtn, font)
@@ -705,6 +708,7 @@ func startSplit() {
 		ToolComment:  sendMsg(controls[idToolCommentCheck], bmGetCheck, 0, 0) == 1,
 		ClearFolder:  sendMsg(controls[idClearCheck], bmGetCheck, 0, 0) == 1,
 		Verify:       sendMsg(controls[idVerifyCheck], bmGetCheck, 0, 0) == 1,
+		WrapSafe:     sendMsg(controls[idWrapCheck], bmGetCheck, 0, 0) == 1,
 		Log:          queueLog,
 	}
 	// 先做最基本的检查，缺什么直接弹窗说清，不让用户猜

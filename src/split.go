@@ -52,6 +52,7 @@ type Options struct {
 	ToolComment  bool   // 换刀行前的刀具注释行归新段，刀名进文件名（{刀名}）
 	ClearFolder  bool   // 分割前清空输出文件夹里的旧文件（只删文件，不删子文件夹）
 	Verify       bool   // 分割后校验：分段拼回与原文件逐字节对比
+	WrapSafe     bool   // 另存单刀可上机包装版（默认关，原分段不动）
 	Progress     func(done, total int64)
 	Log          func(string)
 }
@@ -597,6 +598,22 @@ func Split(opts Options) (*Result, error) {
 		result.Verified = true
 		opts.logf("校验通过：分段按顺序拼回去，与原文件逐字节完全一致，没有丢、没有乱序。")
 	}
+	// 单刀上机安全包装（可选、默认关）：另存 _可上机 新文件，原分段不动
+	if opts.WrapSafe {
+		for i, sg := range segs {
+			if sg.label == "程序头" {
+				continue
+			}
+			ext := filepath.Ext(names[i])
+			wrapName := strings.TrimSuffix(names[i], ext) + "_可上机" + ext
+			if err := writeWrappedSegment(opts.InputPath, sg.start, sg.end, sg.label, sg.seq, names[i], filepath.Join(outFolder, wrapName)); err != nil {
+				opts.logf("包装版 %s 没生成（原分段不受影响）：%v", wrapName, err)
+			} else {
+				opts.logf("已生成包装版 %s（上机前核对程序号/坐标系/刀补，先空运行）", wrapName)
+			}
+		}
+	}
+
 	// 写切点清单文件（不动任何 NC 字节）
 	if err := func() error {
 		h := sha256.New()
@@ -610,8 +627,8 @@ func Split(opts Options) (*Result, error) {
 		}
 		f.Close()
 		var b strings.Builder
-		fmt.Fprintf(&b, "切点清单\n原文件：%s\n原文件 SHA-256：%x\n总行数：%d\n分段数：%d（含程序头）\n\n",
-			opts.InputPath, h.Sum(nil), totalLines, len(segs))
+		fmt.Fprintf(&b, "切点清单\n安全提示：分段不能直接单独上机，上机前核对程序头/坐标系/刀补/模态，先空运行确认。\n原文件：%s\n原文件 SHA-256：%x\n总行数：%d\n分段规则：%s\n切点数：%d\n分段数：%d（含程序头）\n\n",
+			opts.InputPath, h.Sum(nil), totalLines, presetName(opts.Preset), len(bounds), len(segs))
 		for i, sg := range segs {
 			desc := sg.label
 			if sg.name != "" {
@@ -632,6 +649,108 @@ func Split(opts Options) (*Result, error) {
 	doneWork = totalWork
 	report()
 	return result, nil
+}
+
+func presetName(p int) string {
+	switch p {
+	case PresetToolChange:
+		return "T刀号+M06 换刀行（默认）"
+	case PresetToolLine:
+		return "以 T 刀号开头的行分段"
+	case PresetM06Only:
+		return "只认单独 M06/M6 行"
+	case PresetKeyword:
+		return "自定义关键词"
+	case PresetRegex:
+		return "自定义正则表达式"
+	}
+	return "未知规则"
+}
+
+// writeWrappedSegment 生成单刀可上机包装版：补 %/程序号/安全行/回零/G43 刀补，
+// 中间程序结束改 M01，结尾补 M05/回零/M30/%。只写新文件，不动原分段。
+func writeWrappedSegment(srcPath string, start, end int64, label string, seq int, segName, outPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".包装中-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error { tmp.Close(); os.Remove(tmpName); return err }
+	w := bufio.NewWriterSize(tmp, 256*1024)
+	// 先探换行风格
+	eol := "\r\n"
+	probe := make([]byte, 4096)
+	if n, _ := src.ReadAt(probe, start); n > 0 && !bytes.Contains(probe[:n], []byte("\r\n")) && bytes.Contains(probe[:n], []byte("\n")) {
+		eol = "\n"
+	}
+	head := []string{
+		"%",
+		fmt.Sprintf("O9%03d", seq),
+		fmt.Sprintf("(单刀上机包装版 原分段 %s)", segName),
+		"(上机前核对: 程序号/坐标系G54/刀补/模态 先空运行)",
+		"G90 G54 G17 G40 G49 G80 G21",
+		"G91 G28 Z0",
+		"G90",
+	}
+	if strings.HasPrefix(label, "T") && len(label) > 1 && label[1] >= '0' && label[1] <= '9' {
+		head = append(head, fmt.Sprintf("G43 H%s (刀补号按刀号 核对)", label[1:]))
+	}
+	for _, h := range head {
+		if _, err := w.WriteString(h + eol); err != nil {
+			return fail(err)
+		}
+	}
+	sr := io.NewSectionReader(src, start, end-start)
+	r := bufio.NewReaderSize(sr, 256*1024)
+	endsNL := true
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			endsNL = bytes.HasSuffix(line, []byte("\n"))
+			out := line
+			if pos := findProgramEnd(line); len(pos) > 0 {
+				out = append([]byte{}, line...)
+				for ord := len(pos) - 1; ord >= 0; ord-- {
+					p := pos[ord]
+					repl := "M01"
+					if out[p.pos] == 'm' {
+						repl = "m01"
+					}
+					out = append(out[:p.pos], append([]byte(repl), out[p.pos+p.len:]...)...)
+				}
+			}
+			if _, err := w.Write(out); err != nil {
+				return fail(err)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fail(rerr)
+		}
+	}
+	if !endsNL {
+		w.WriteString(eol)
+	}
+	for _, f := range []string{"M05", "G91 G28 Z0", "G90", "M30", "%"} {
+		if _, err := w.WriteString(f + eol); err != nil {
+			return fail(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, outPath)
 }
 
 // displayLine 把一行原文转成可读文本（切点清单用，GBK 自动解码，截断长行）。
