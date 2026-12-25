@@ -55,17 +55,16 @@ func TestSaveAsPathsNoDoubleSuffix(t *testing.T) {
 func TestWrapSafe(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "prog.nc")
-	content := "%\nO1000\nT20 M06\nG00 X1\nM30\n%\n"
+	// 程序头用 G55 英制，段尾含 M30 和 %
+	content := "%\nO1000\nG90 G55 G17 G40 G49 G80 G20\nT20 M06\nG00 X1\nM30\n%\n"
 	os.WriteFile(src, []byte(content), 0o644)
-	// 默认关：不生成包装版
 	res, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(res.OutFolder, "001_T20_可上机.nc")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "prog_可上机")); !os.IsNotExist(err) {
 		t.Fatal("默认关时不应生成包装版")
 	}
-	// 勾选：生成包装版，原分段字节不变
 	res, err = Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true, WrapSafe: true})
 	if err != nil {
 		t.Fatal(err)
@@ -74,17 +73,70 @@ func TestWrapSafe(t *testing.T) {
 	if string(seg) != "T20 M06\nG00 X1\nM30\n%\n" {
 		t.Fatalf("原分段被改动: %q", seg)
 	}
-	wrapped, err := os.ReadFile(filepath.Join(res.OutFolder, "001_T20_可上机.nc"))
+	wrapPath := filepath.Join(dir, "prog_可上机", "001_T20_可上机.nc")
+	wrapped, err := os.ReadFile(wrapPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := string(wrapped)
-	for _, want := range []string{"%\nO9001\n", "G90 G54 G17 G40 G49 G80 G21", "G43 H20", "T20 M06", "M01\n", "M05\nG91 G28 Z0\nG90\nM30\n%\n"} {
+	for _, want := range []string{"%\nO9001\n", "G90 G55 G17 G40 G49 G80 G20", "T20 M06\nG43 H20", "M01\n", "M05\nG91 G28 Z0\nG90\nM30\n%\n"} {
 		if !strings.Contains(w, want) {
 			t.Fatalf("包装版缺 %q:\n%s", want, w)
 		}
 	}
-	if strings.Count(w, "M30") != 1 {
-		t.Fatalf("包装版应只有一个结尾 M30:\n%s", w)
+	if strings.Count(w, "%\n") != 2 || !strings.HasPrefix(w, "%\n") || !strings.HasSuffix(w, "M30\n%\n") {
+		t.Fatalf("包装版中间不应有 %% 行:\n%s", w)
+	}
+	if strings.Contains(w, "G54") {
+		t.Fatalf("不应猜 G54:\n%s", w)
+	}
+	// 同名包装版不覆盖、加后缀
+	if _, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, WrapSafe: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "prog_可上机", "001_T20_可上机_2.nc")); err != nil {
+		t.Fatal("同名包装版应加 _2 后缀", err)
+	}
+	// 清单记录包装版
+	list, _ := os.ReadFile(filepath.Join(dir, "prog_切点清单.txt"))
+	if !strings.Contains(string(list), "单刀可上机包装版") {
+		t.Fatal("清单应记录包装版")
+	}
+}
+
+func TestWrapSafeRefusals(t *testing.T) {
+	// 程序头无模态：不生成
+	dir := t.TempDir()
+	src := filepath.Join(dir, "a.nc")
+	os.WriteFile(src, []byte("%\nO1000\nT20 M06\nG00\nM30\n"), 0o644)
+	if _, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, WrapSafe: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a_可上机", "001_T20_可上机.nc")); !os.IsNotExist(err) {
+		t.Fatal("程序头无模态不应生成包装版")
+	}
+	// 只认 M06 规则、段首只有 M06 没刀号：不生成
+	dir2 := t.TempDir()
+	src2 := filepath.Join(dir2, "b.nc")
+	os.WriteFile(src2, []byte("%\nO1000\nG90 G54 G21\nM06\nG00\nM30\n"), 0o644)
+	if _, err := Split(Options{InputPath: src2, OutputDir: dir2, Preset: PresetM06Only, WrapSafe: true}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir2, "b_可上机"))
+	if len(entries) != 0 {
+		t.Fatal("没刀号不应生成包装版")
+	}
+	// 段内已有 G43 不重复补；GBK 源文件插入行纯 ASCII
+	dir3 := t.TempDir()
+	src3 := filepath.Join(dir3, "c.nc")
+	gbk := append([]byte("%\nO1000\nG90 G54 G21\nT20 M06\nG43 H20 Z50.\nG00 ("), 0xD6, 0xD0)
+	gbk = append(gbk, []byte(")\nM30\n%\n")...)
+	os.WriteFile(src3, gbk, 0o644)
+	if _, err := Split(Options{InputPath: src3, OutputDir: dir3, Preset: PresetToolChange, WrapSafe: true}); err != nil {
+		t.Fatal(err)
+	}
+	w, _ := os.ReadFile(filepath.Join(dir3, "c_可上机", "001_T20_可上机.nc"))
+	if strings.Count(string(w), "G43") != 1 {
+		t.Fatalf("已有 G43 不应重复补:\n%s", w)
 	}
 }

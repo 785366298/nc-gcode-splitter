@@ -319,7 +319,7 @@ func runGUI() {
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.6.0")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.6.1")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -719,6 +719,15 @@ func startSplit() {
 	if output == "" {
 		msgBox("还没有选择输出位置。\n点输出位置右边的「浏览」选一个文件夹。", "还差一步", mbOK|mbIconWarning)
 		return
+	}
+	if opts.WrapSafe {
+		if msgBox("已勾选单刀可上机包装版。每段会另存到输出旁的「原名_可上机」文件夹，插入内容：\n\n"+
+			"开头：% / O9xxx 程序号 / 原程序头（去 % 和 O 号）/ 段首没换刀时补 T刀号 M06 / 换刀后补 G43 H刀补\n"+
+			"结尾：M05 / G91 G28 Z0 / G90 / M30 / %\n\n"+
+			"程序头提取不到坐标系等模态的段不会生成包装版。程序号可能与机床已有程序重号。\n"+
+			"上机前必须核对并空运行。确定继续吗？", "包装版确认", mbYesNo|mbIconQuest) != idYes {
+			return
+		}
 	}
 	if (preset == PresetKeyword || preset == PresetRegex) && opts.Custom == "" {
 		what := "关键词"

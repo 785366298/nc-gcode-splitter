@@ -598,18 +598,39 @@ func Split(opts Options) (*Result, error) {
 		result.Verified = true
 		opts.logf("校验通过：分段按顺序拼回去，与原文件逐字节完全一致，没有丢、没有乱序。")
 	}
-	// 单刀上机安全包装（可选、默认关）：另存 _可上机 新文件，原分段不动
+	// 单刀上机安全包装（可选、默认关）：另存到输出文件夹旁的 {原名}_可上机/，
+	// 不污染分段文件夹的拼回校验；原分段不动；同名不覆盖、加后缀。
+	var wrapList []string
 	if opts.WrapSafe {
+		wrapDir := filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_可上机")
+		headerEnd := bounds[0].start
 		for i, sg := range segs {
 			if sg.label == "程序头" {
 				continue
 			}
 			ext := filepath.Ext(names[i])
 			wrapName := strings.TrimSuffix(names[i], ext) + "_可上机" + ext
-			if err := writeWrappedSegment(opts.InputPath, sg.start, sg.end, sg.label, sg.seq, names[i], filepath.Join(outFolder, wrapName)); err != nil {
+			if err := os.MkdirAll(wrapDir, 0o755); err != nil {
+				opts.logf("包装版文件夹建不了（原分段不受影响）：%v", err)
+				break
+			}
+			outPath := filepath.Join(wrapDir, wrapName)
+			for k := 2; ; k++ {
+				if _, err := os.Stat(outPath); os.IsNotExist(err) {
+					break
+				}
+				outPath = filepath.Join(wrapDir, strings.TrimSuffix(wrapName, ext)+"_"+strconv.Itoa(k)+ext)
+			}
+			generated, reason, err := writeWrappedSegment(opts.InputPath, 0, headerEnd, sg.start, sg.end, sg.label, sg.seq, names[i], outPath)
+			switch {
+			case err != nil:
 				opts.logf("包装版 %s 没生成（原分段不受影响）：%v", wrapName, err)
-			} else {
-				opts.logf("已生成包装版 %s（上机前核对程序号/坐标系/刀补，先空运行）", wrapName)
+			case !generated:
+				opts.logf("包装版 %s 没生成：%s", wrapName, reason)
+				wrapList = append(wrapList, wrapName+"（没生成："+reason+"）")
+			default:
+				opts.logf("已生成包装版 %s（程序号 O9%03d 可能与机床已有程序重号，上机前核对并先空运行）", outPath, sg.seq%1000)
+				wrapList = append(wrapList, outPath)
 			}
 		}
 	}
@@ -640,6 +661,12 @@ func Split(opts Options) (*Result, error) {
 			}
 			b.WriteString("）\n")
 		}
+		if len(wrapList) > 0 {
+			b.WriteString("\n单刀可上机包装版：\n")
+			for _, wn := range wrapList {
+				b.WriteString("  " + wn + "\n")
+			}
+		}
 		return os.WriteFile(filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_切点清单.txt"), []byte(b.String()), 0o644)
 	}(); err != nil {
 		opts.logf("切点清单没写成（不影响分段文件）：%v", err)
@@ -667,79 +694,169 @@ func presetName(p int) string {
 	return "未知规则"
 }
 
-// writeWrappedSegment 生成单刀可上机包装版：补 %/程序号/安全行/回零/G43 刀补，
-// 中间程序结束改 M01，结尾补 M05/回零/M30/%。只写新文件，不动原分段。
-func writeWrappedSegment(srcPath string, start, end int64, label string, seq int, segName, outPath string) error {
+var (
+	reModalG  = regexp.MustCompile(`(^|[^A-Z])G(54|55|56|57|58|59|20|21|90|91|17|18|19|40|41|42|43|49|80|98|99)([^0-9]|$)`)
+	reONumber = regexp.MustCompile(`^O[0-9]+([^0-9]|$)`)
+	reG43     = regexp.MustCompile(`(^|[^A-Z])G43([^0-9]|$)`)
+	reToolNum = regexp.MustCompile(`^T([0-9]+)$`)
+)
+
+// writeWrappedSegment 生成单刀可上机包装版。安全原则：不猜模态——
+// 带上原程序头内容（去 %/O 号/BOM），程序头提取不到模态就不生成；
+// 段内 % 行和 O 程序号行剔除，全文件只有头尾两个 %；
+// G43 补在换刀行之后（段内已有 G43 不重复补）；段首没换刀指令就补 T<刀号> M06；
+// 没刀号不生成。插入行全 ASCII，避免 GBK 源文件乱码。只写新文件，不动原分段。
+func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int64, label string, seq int, segName, outPath string) (bool, string, error) {
+	m := reToolNum.FindStringSubmatch(label)
+	if m == nil {
+		return false, "这一段没有明确刀号（" + label + "），为安全不生成包装版", nil
+	}
+	toolDigits := m[1]
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	defer src.Close()
+
+	readLines := func(a, b int64) ([][]byte, error) {
+		var lines [][]byte
+		r := bufio.NewReaderSize(io.NewSectionReader(src, a, b-a), 256*1024)
+		for {
+			line, rerr := r.ReadBytes('\n')
+			if len(line) > 0 {
+				lines = append(lines, line)
+			}
+			if rerr == io.EOF {
+				return lines, nil
+			}
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+	}
+	headerLines, err := readLines(headerStart, headerEnd)
+	if err != nil {
+		return false, "", err
+	}
+	// 程序头去 BOM/%/O 号，并检查有没有实际模态
+	var keptHeader [][]byte
+	hasModal := false
+	for i, line := range headerLines {
+		if i == 0 {
+			line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "%" || reONumber.MatchString(strings.ToUpper(trimmed)) {
+			continue
+		}
+		if reModalG.Match(upperASCII(stripComments(line))) {
+			hasModal = true
+		}
+		keptHeader = append(keptHeader, line)
+	}
+	if !hasModal {
+		return false, "原程序头里提取不到坐标系等模态（G54/G55/G20/G21 等），不猜、不生成，请手工补程序头", nil
+	}
+	bodyLines, err := readLines(start, end)
+	if err != nil {
+		return false, "", err
+	}
+	hasG43, hasToolChange := false, false
+	for _, line := range bodyLines {
+		upper := upperASCII(stripComments(line))
+		if reG43.Match(upper) {
+			hasG43 = true
+		}
+		if reM06.Match(upper) {
+			hasToolChange = true
+		}
+	}
+	eol := "\r\n"
+	for _, line := range bodyLines {
+		if bytes.HasSuffix(line, []byte("\n")) {
+			if !bytes.HasSuffix(line, []byte("\r\n")) {
+				eol = "\n"
+			}
+			break
+		}
+	}
+
 	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".包装中-*.tmp")
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	tmpName := tmp.Name()
-	fail := func(err error) error { tmp.Close(); os.Remove(tmpName); return err }
+	fail := func(err error) (bool, string, error) { tmp.Close(); os.Remove(tmpName); return false, "", err }
 	w := bufio.NewWriterSize(tmp, 256*1024)
-	// 先探换行风格
-	eol := "\r\n"
-	probe := make([]byte, 4096)
-	if n, _ := src.ReadAt(probe, start); n > 0 && !bytes.Contains(probe[:n], []byte("\r\n")) && bytes.Contains(probe[:n], []byte("\n")) {
-		eol = "\n"
+	writeLine := func(s string) error {
+		_, err := w.WriteString(s + eol)
+		return err
 	}
-	head := []string{
+	writeRaw := func(line []byte) error {
+		if _, err := w.Write(line); err != nil {
+			return err
+		}
+		if !bytes.HasSuffix(line, []byte("\n")) {
+			return writeLine("")
+		}
+		return nil
+	}
+	for _, h := range []string{
 		"%",
-		fmt.Sprintf("O9%03d", seq),
-		fmt.Sprintf("(单刀上机包装版 原分段 %s)", segName),
-		"(上机前核对: 程序号/坐标系G54/刀补/模态 先空运行)",
-		"G90 G54 G17 G40 G49 G80 G21",
-		"G91 G28 Z0",
-		"G90",
-	}
-	if strings.HasPrefix(label, "T") && len(label) > 1 && label[1] >= '0' && label[1] <= '9' {
-		head = append(head, fmt.Sprintf("G43 H%s (刀补号按刀号 核对)", label[1:]))
-	}
-	for _, h := range head {
-		if _, err := w.WriteString(h + eol); err != nil {
+		fmt.Sprintf("O9%03d", seq%1000),
+		fmt.Sprintf("(WRAPPED SINGLE TOOL - %s)", segName),
+		"(CHECK: PROG NO / WORK OFFSET / TOOL LENGTH / MODAL - DRY RUN FIRST)",
+	} {
+		if err := writeLine(h); err != nil {
 			return fail(err)
 		}
 	}
-	sr := io.NewSectionReader(src, start, end-start)
-	r := bufio.NewReaderSize(sr, 256*1024)
-	endsNL := true
-	for {
-		line, rerr := r.ReadBytes('\n')
-		if len(line) > 0 {
-			endsNL = bytes.HasSuffix(line, []byte("\n"))
-			out := line
-			if pos := findProgramEnd(line); len(pos) > 0 {
-				out = append([]byte{}, line...)
-				for ord := len(pos) - 1; ord >= 0; ord-- {
-					p := pos[ord]
-					repl := "M01"
-					if out[p.pos] == 'm' {
-						repl = "m01"
-					}
-					out = append(out[:p.pos], append([]byte(repl), out[p.pos+p.len:]...)...)
-				}
-			}
-			if _, err := w.Write(out); err != nil {
+	for _, line := range keptHeader {
+		if err := writeRaw(line); err != nil {
+			return fail(err)
+		}
+	}
+	if !hasToolChange {
+		if err := writeLine("T" + toolDigits + " M06"); err != nil {
+			return fail(err)
+		}
+		if !hasG43 {
+			if err := writeLine("G43 H" + toolDigits + " (CHECK TOOL LENGTH OFFSET)"); err != nil {
 				return fail(err)
 			}
 		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return fail(rerr)
-		}
 	}
-	if !endsNL {
-		w.WriteString(eol)
+	g43Inserted := hasG43 || !hasToolChange
+	for _, line := range bodyLines {
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "%" || reONumber.MatchString(strings.ToUpper(trimmed)) {
+			continue // 段内 % / O 号剔除，全文件只有头尾两个 %
+		}
+		out := line
+		if pos := findProgramEnd(line); len(pos) > 0 {
+			out = append([]byte{}, line...)
+			for ord := len(pos) - 1; ord >= 0; ord-- {
+				p := pos[ord]
+				repl := "M01"
+				if out[p.pos] == 'm' {
+					repl = "m01"
+				}
+				out = append(out[:p.pos], append([]byte(repl), out[p.pos+p.len:]...)...)
+			}
+		}
+		if err := writeRaw(out); err != nil {
+			return fail(err)
+		}
+		if !g43Inserted && reM06.Match(upperASCII(stripComments(line))) {
+			// G43 补在换刀行之后，刀长补偿挂本把刀
+			if err := writeLine("G43 H" + toolDigits + " (CHECK TOOL LENGTH OFFSET)"); err != nil {
+				return fail(err)
+			}
+			g43Inserted = true
+		}
 	}
 	for _, f := range []string{"M05", "G91 G28 Z0", "G90", "M30", "%"} {
-		if _, err := w.WriteString(f + eol); err != nil {
+		if err := writeLine(f); err != nil {
 			return fail(err)
 		}
 	}
@@ -748,9 +865,13 @@ func writeWrappedSegment(srcPath string, start, end int64, label string, seq int
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
-		return err
+		return false, "", err
 	}
-	return os.Rename(tmpName, outPath)
+	if err := os.Rename(tmpName, outPath); err != nil {
+		os.Remove(tmpName)
+		return false, "", err
+	}
+	return true, "", nil
 }
 
 // displayLine 把一行原文转成可读文本（切点清单用，GBK 自动解码，截断长行）。
