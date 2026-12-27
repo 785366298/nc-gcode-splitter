@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -95,6 +96,10 @@ var (
 	rePureTool = regexp.MustCompile(`^(N[0-9]+)?\s*T0*([0-9]{1,6})(\s*D0*[0-9]+)?\s*$`)
 	// 以 T 开头的行（行号可选）
 	reToolLineStart = regexp.MustCompile(`^(N[0-9]+)?\s*T0*([0-9]{1,6})([^0-9.]|$)`)
+	// 纯宏刀号行：整行只有行号(可选)+T#变量号（方括号可有可无）
+	rePureMacroTool = regexp.MustCompile(`^(N[0-9]+)?\s*T\s*\[?#([0-9]+)\]?\s*$`)
+	// 以宏刀号开头的行（行号可选）
+	reMacroToolLineStart = regexp.MustCompile(`^(N[0-9]+)?\s*T\s*\[?#([0-9]+)`)
 )
 
 // stripComments 去掉 (注释) 和 ; 注释，只用于识别，不影响输出内容。
@@ -145,7 +150,7 @@ func toolLabel(digits string) string {
 }
 
 // extractTool 从一行（已去注释、已大写）里提取刀号标签，没有返回 ""。
-var reMacroTool = regexp.MustCompile(`(^|[^A-Z])T#([0-9]+)`)
+var reMacroTool = regexp.MustCompile(`(^|[^A-Z])T\s*\[?#([0-9]+)`)
 
 func extractTool(upper []byte) string {
 	if m := reTool.FindSubmatch(upper); m != nil {
@@ -155,6 +160,148 @@ func extractTool(upper []byte) string {
 		return "T#" + string(m[2]) // 宏刀号，如 T#100
 	}
 	return ""
+}
+
+// ---- NC 块解析（包装安全检查共用，A4/A6/B6） ----
+// 把一行去注释、大写后拆成「字母+值」的词，紧凑写法（T7M6X#100）、
+// 省零小数（Z-.5）、带符号（Z+1）、宏值（X#100）都能拆开。
+// 只用于识别，不改输出内容。
+type blockWords struct {
+	g         []string // 归一化 G 字，如 "0" "54" "54.1" "90"
+	m06       bool
+	tool      string // 块内 T 刀号标签，如 T07；没有为空
+	toolMacro bool   // 块内是宏刀号 T#变量
+	hasH      bool
+	h         string // H 后数字原文；宏/缺失时为空
+	hMacro    bool
+	axis      bool // 有带值的轴字 X/Y/Z/A/B/C/U/V/W
+}
+
+func parseBlock(line []byte) blockWords {
+	s := upperASCII(stripComments(bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})))
+	var w blockWords
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 'A' || c > 'Z' {
+			i++
+			continue
+		}
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == '.' || s[j] == '#' || s[j] == '[' || s[j] == ']') {
+			j++
+		}
+		val := string(s[i+1 : j])
+		i = j
+		switch c {
+		case 'G':
+			if v := normalizeG(val); v != "" {
+				w.g = append(w.g, v)
+			}
+		case 'M':
+			if n, err := strconv.Atoi(val); err == nil && n == 6 {
+				w.m06 = true
+			}
+		case 'T':
+			if strings.HasPrefix(val, "#") || strings.HasPrefix(val, "[") {
+				w.toolMacro = true
+			} else if val != "" {
+				if _, err := strconv.Atoi(val); err == nil {
+					w.tool = toolLabel(val)
+				}
+			}
+		case 'H':
+			w.hasH = true
+			if strings.Contains(val, "#") {
+				w.hMacro = true
+			} else {
+				w.h = val
+			}
+		case 'X', 'Y', 'Z', 'A', 'B', 'C', 'U', 'V', 'W':
+			if strings.Trim(val, "+-.") != "" {
+				w.axis = true
+			}
+		}
+	}
+	return w
+}
+
+// normalizeG 把 G 字归一化：G00→0、G01→1、G54.1 保持 54.1；非法返回空。
+func normalizeG(val string) string {
+	if val == "" || strings.ContainsAny(val, "#[]+-") {
+		return ""
+	}
+	intPart, frac, hasFrac := strings.Cut(val, ".")
+	if intPart == "" {
+		return ""
+	}
+	n, err := strconv.Atoi(intPart)
+	if err != nil {
+		return ""
+	}
+	if hasFrac {
+		if frac == "" {
+			return strconv.Itoa(n)
+		}
+		return strconv.Itoa(n) + "." + frac
+	}
+	return strconv.Itoa(n)
+}
+
+func (w blockWords) hasG(code string) bool {
+	for _, g := range w.g {
+		if g == code {
+			return true
+		}
+	}
+	return false
+}
+
+// motion 这一块会不会真的动轴：带值轴字、回参考点 G28、
+// 固定循环 G73/G74/G76/G81-G89（无轴字也会按上一位置重复钻孔）。
+// 单独的 G00/G01/G90/G54 不动轴，不算运动（B6）。
+func (w blockWords) motion() bool {
+	if w.axis {
+		return true
+	}
+	for _, g := range w.g {
+		switch g {
+		case "28", "73", "74", "76", "81", "82", "83", "84", "85", "86", "87", "88", "89":
+			return true
+		}
+	}
+	return false
+}
+
+// modalState 有效模态（坐标系/单位/距离方式），按执行顺序更新、末态为准（A5）。
+type modalState struct {
+	offset string // G54-G59，或扩展坐标系如 G54.1（与普通坐标系视为不同）
+	unit   string // G20/G21
+	dist   string // G90/G91
+}
+
+func (ms *modalState) apply(w blockWords) {
+	for _, g := range w.g {
+		switch g {
+		case "54", "55", "56", "57", "58", "59":
+			ms.offset = "G" + g
+		case "20", "21":
+			ms.unit = "G" + g
+		case "90":
+			ms.dist = "G90"
+		case "91":
+			ms.dist = "G91"
+		default:
+			// G54.1 这类扩展坐标系：有效坐标系已不是普通 G54，记成它本身
+			if strings.HasPrefix(g, "54.") || strings.HasPrefix(g, "55.") || strings.HasPrefix(g, "56.") ||
+				strings.HasPrefix(g, "57.") || strings.HasPrefix(g, "58.") || strings.HasPrefix(g, "59.") {
+				ms.offset = "G" + g
+			}
+			// G90.1/G91.1 是圆心方式，不改变距离方式，不记
+		}
+	}
 }
 
 var reToolComment = regexp.MustCompile(`(?i)TOOL\s*[-:#]?\s*0*[0-9]+`)
@@ -241,14 +388,30 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 			return false, "", false, ""
 		}
 	}
+	line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF}) // BOM 在 T 行前也要认
 	stripped := upperASCII(stripComments(line))
 	trimmed := bytes.TrimSpace(stripped)
 
 	switch m.preset {
-	case PresetToolChange, PresetM06Only:
+	case PresetM06Only:
+		if pm := rePureTool.FindSubmatch(trimmed); pm != nil {
+			return false, "", true, toolLabel(string(pm[2]))
+		}
+		if pm := rePureMacroTool.FindSubmatch(trimmed); pm != nil {
+			return false, "", true, "T#" + string(pm[2])
+		}
+		if regexp.MustCompile(`^(N[0-9]+\s*)?M0?6\s*$`).Match(trimmed) {
+			label := "换刀"
+			return true, label, false, ""
+		}
+	case PresetToolChange:
 		if pm := rePureTool.FindSubmatch(trimmed); pm != nil {
 			// 纯 T 行先不决定：下一行是 M06 时它属于新段（见扫描逻辑）
 			return false, "", true, toolLabel(string(pm[2]))
+		}
+		if pm := rePureMacroTool.FindSubmatch(trimmed); pm != nil {
+			// 纯宏刀号行同理：紧接 M06 时一起归新段（B2），不推算数值刀号
+			return false, "", true, "T#" + string(pm[2])
 		}
 		if reM06.Match(stripped) {
 			label := extractTool(stripped)
@@ -260,6 +423,9 @@ func (m *matcher) classify(line []byte) (bool, string, bool, string) {
 	case PresetToolLine:
 		if tm := reToolLineStart.FindSubmatch(trimmed); tm != nil {
 			return true, toolLabel(string(tm[2])), false, ""
+		}
+		if tm := reMacroToolLineStart.FindSubmatch(trimmed); tm != nil {
+			return true, "T#" + string(tm[2]), false, ""
 		}
 	case PresetKeyword:
 		if bytes.Contains(upperASCII(line), m.keyword) { // 自定义关键词按原文匹配，注释标记也算（用户自定）
@@ -307,10 +473,16 @@ var illegalNameChars = strings.NewReplacer(
 func sanitizeName(s string) string {
 	s = illegalNameChars.Replace(s)
 	s = strings.Trim(s, " .")
-	upper := strings.ToUpper(s)
+	// Windows 设备保留名带扩展名也保留（CON.nc 仍是保留名，B4）：
+	// 在首个点之前给基本名加下划线改写，普通文件名不动。
+	stem, rest := s, ""
+	if dot := strings.Index(s, "."); dot > 0 {
+		stem, rest = s[:dot], s[dot:]
+	}
+	upper := strings.ToUpper(stem)
 	if upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
 		(len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) && upper[3] >= '1' && upper[3] <= '9') {
-		s += "_"
+		s = stem + "_" + rest
 	}
 	return s
 }
@@ -376,7 +548,7 @@ func Split(opts Options) (*Result, error) {
 	// 防止清空选项误删源文件
 	absInput, _ := filepath.Abs(opts.InputPath)
 	absOut, _ := filepath.Abs(outFolder)
-	if opts.ClearFolder && filepath.Dir(absInput) == absOut {
+	if opts.ClearFolder && strings.EqualFold(filepath.Dir(absInput), absOut) {
 		return nil, fmt.Errorf("源文件就在输出文件夹里，又勾了「清空输出文件夹」，这样会把源文件删掉，已停止。\n请换一个输出位置，或取消勾选清空。")
 	}
 
@@ -390,12 +562,24 @@ func Split(opts Options) (*Result, error) {
 
 	// ---------- 第一遍：扫描，记录分段位置 ----------
 	opts.logf("正在扫描源文件（%s，%.2f MB）……", filepath.Base(opts.InputPath), float64(size)/1024/1024)
-	bounds, totalLines, err := scan(opts.InputPath, m, func(read int64) {
+	scanHash, herr := fileHash(opts.InputPath)
+	if herr != nil {
+		return nil, herr
+	}
+	bounds, totalLines, scannedHash, err := scan(opts.InputPath, m, func(read int64) {
 		doneWork = read
 		report()
 	})
 	if err != nil {
 		return nil, err
+	}
+	opts.logf("扫描完成：共 %d 行，识别到 %d 把刀。", totalLines, len(bounds))
+	// 扫描期间源文件被改（包括改了又恢复）就停止：切点必须对应同一份输入（A7/C1）
+	if st, serr := os.Stat(opts.InputPath); serr != nil || st.Size() != size {
+		return nil, fmt.Errorf("源文件在扫描过程中被改动了（大小变了），已停止，请重新分割。")
+	}
+	if scannedHash != scanHash {
+		return nil, fmt.Errorf("源文件在扫描过程中被改动了（内容变了），已停止，请重新分割。")
 	}
 	doneWork = size
 	report()
@@ -405,8 +589,6 @@ func Split(opts Options) (*Result, error) {
 			"可能原因：这个程序的换刀写法和当前规则不一样。\n" +
 			"可以换一种分段规则试试，或用「自定义关键词 / 正则」按你机床的换刀行写法来分。")
 	}
-	opts.logf("扫描完成：共 %d 行，识别到 %d 把刀。", totalLines, len(bounds))
-
 	// 组装分段区间
 	type seg struct {
 		start, end int64
@@ -480,7 +662,7 @@ func Split(opts Options) (*Result, error) {
 			name += ext
 		}
 		// 与源文件同名同位置会覆盖源文件，提前拦住
-		if filepath.Join(absOut, name) == absInput {
+		if strings.EqualFold(filepath.Join(absOut, name), absInput) {
 			return nil, fmt.Errorf("分段文件名 %s 和源文件重名、又在同一位置，继续会覆盖源文件，已停止。\n请改命名模板或换输出位置。", name)
 		}
 		base := name
@@ -490,6 +672,20 @@ func Split(opts Options) (*Result, error) {
 		}
 		used[strings.ToLower(name)] = true
 		names[i] = name
+	}
+
+	// 去重后的最终路径再查一遍撞源文件（A3）：固定模板去重加的 _2 也可能
+	// 正好撞上源文件名，大小写不同在 Windows 下同样会覆盖，必须在写入前拦住。
+	if srcInfo, serr := os.Stat(absInput); serr == nil {
+		for _, name := range names {
+			target := filepath.Join(absOut, name)
+			if strings.EqualFold(target, absInput) {
+				return nil, fmt.Errorf("分段文件名 %s 和源文件重名、又在同一位置，继续会覆盖源文件，已停止。\n请改命名模板或换输出位置。", name)
+			}
+			if ti, terr := os.Stat(target); terr == nil && os.SameFile(srcInfo, ti) {
+				return nil, fmt.Errorf("分段文件名 %s 和源文件是同一个文件，继续会覆盖源文件，已停止。\n请改命名模板或换输出位置。", name)
+			}
+		}
 	}
 
 	// 切点清单打进日志，生成前可核对每个切点
@@ -510,31 +706,10 @@ func Split(opts Options) (*Result, error) {
 	if err := os.MkdirAll(outFolder, 0o755); err != nil {
 		return nil, fmt.Errorf("建不了输出文件夹：%s\n原因：%v\n请确认输出位置存在、且你有写入权限。", outFolder, err)
 	}
-	if opts.ClearFolder {
-		entries, err := os.ReadDir(outFolder)
-		if err != nil {
-			return nil, fmt.Errorf("读不了输出文件夹：%s\n原因：%v", outFolder, err)
-		}
-		removed := 0
-		for _, e := range entries {
-			if e.IsDir() {
-				continue // 只删文件，不删子文件夹
-			}
-			p := filepath.Join(outFolder, e.Name())
-			if ap, _ := filepath.Abs(p); ap == absInput {
-				continue
-			}
-			if err := os.Remove(p); err != nil {
-				return nil, fmt.Errorf("清空旧文件失败：%s\n原因：%v\n（文件可能正被别的程序占用，关掉它再试。）", p, err)
-			}
-			removed++
-		}
-		if removed > 0 {
-			opts.logf("已按你的选择清空输出文件夹里的 %d 个旧文件（子文件夹没动）。", removed)
-		}
-	}
 
-	// ---------- 第二遍：按区间原样复制 ----------
+	// ---------- 第二遍：按区间原样复制到临时文件 ----------
+	// 先把全部分段写成临时文件并核对复制字节流哈希，全部对了才清空旧文件、
+	// 改名交付（A7/C3）：中途源文件被改或写入失败时，旧文件还在、半成品不交付。
 	src, err := os.Open(opts.InputPath)
 	if err != nil {
 		return nil, fmt.Errorf("打不开源文件：%v\n（文件可能正被别的程序占用。）", err)
@@ -543,53 +718,106 @@ func Split(opts Options) (*Result, error) {
 	if st, err := src.Stat(); err != nil || st.Size() != size {
 		return nil, fmt.Errorf("源文件在分割过程中被改动了（大小变了），已停止，请重新分割。")
 	}
+	if h2, herr := fileHash(opts.InputPath); herr != nil || h2 != scanHash {
+		return nil, fmt.Errorf("源文件在扫描后被改动了（内容变了），已停止，请重新分割。")
+	}
 
 	result := &Result{OutFolder: outFolder, ToolCount: len(bounds)}
 	buf := make([]byte, 256*1024)
-	for i, s := range segs {
-		target := filepath.Join(outFolder, names[i])
-		if _, err := os.Stat(target); err == nil {
-			opts.logf("覆盖已有文件：%s", names[i])
+	copyHash := sha256.New()
+	tmpNames := make([]string, len(segs))
+	cleanupTmps := func() {
+		for _, tn := range tmpNames {
+			if tn != "" {
+				os.Remove(tn)
+			}
 		}
+	}
+	for i, s := range segs {
 		tmp, err := os.CreateTemp(outFolder, ".分割中-*.tmp")
 		if err != nil {
+			cleanupTmps()
 			return result, fmt.Errorf("在输出文件夹里建不了文件：%s\n原因：%v\n请确认有写入权限、磁盘没满。", outFolder, err)
 		}
-		tmpName := tmp.Name()
+		tmpNames[i] = tmp.Name()
 		if _, err := src.Seek(s.start, io.SeekStart); err != nil {
 			tmp.Close()
-			os.Remove(tmpName)
+			cleanupTmps()
 			return result, fmt.Errorf("读取源文件失败：%v", err)
 		}
-		written, copyErr := copyNProgress(tmp, src, s.end-s.start, buf, func(n int64) {
+		written, copyErr := copyNProgress(io.MultiWriter(tmp, copyHash), src, s.end-s.start, buf, func(n int64) {
 			// 段首尾相接，段起始位置即此前已复制的字节数
 			doneWork = size + s.start + n
 			report()
 		})
 		closeErr := tmp.Close()
 		if copyErr != nil || closeErr != nil || written != s.end-s.start {
-			os.Remove(tmpName)
+			cleanupTmps()
 			e := copyErr
 			if e == nil {
 				e = closeErr
 			}
-			return result, fmt.Errorf("写分段文件 %s 时失败：%v\n已写好的 %d 个分段在输出文件夹里，这个没写完的已删除，不会拿半成品糊弄。", names[i], e, len(result.Files))
+			return result, fmt.Errorf("写分段文件 %s 时失败：%v\n没写完的临时文件已删除，旧文件没动，不会拿半成品糊弄。", names[i], e)
 		}
-		if err := os.Rename(tmpName, target); err != nil {
-			os.Remove(tmpName)
-			return result, fmt.Errorf("把分段文件改名为 %s 时失败：%v\n（同名文件可能正被别的程序占用，关掉它再试。）", names[i], err)
-		}
-		result.Files = append(result.Files, SegmentInfo{
-			FileName: names[i], ToolLabel: s.label, ToolName: s.name, Start: s.start, End: s.end, Lines: s.lines,
-		})
 		desc := s.label
 		if s.name != "" {
 			desc += " " + s.name
 		}
 		opts.logf("已生成 %s（%s，%d 行，%.2f KB）", names[i], desc, s.lines, float64(s.end-s.start)/1024)
 	}
+	// 复制的字节流必须与扫描时同一份输入（A7）：对不上说明复制中源文件被改，
+	// 分段新旧混杂，整批不交付。
+	if hex.EncodeToString(copyHash.Sum(nil)) != scanHash {
+		cleanupTmps()
+		return result, fmt.Errorf("源文件在复制过程中被改动了（内容变了），分段可能新旧混杂，已停止且没有交付，请重新分割。")
+	}
 	doneWork = size * 2
 	report()
+
+	// 新分段全部准备好之后才清空旧文件（C3），且不删刚写好的临时文件和源文件
+	if opts.ClearFolder {
+		entries, err := os.ReadDir(outFolder)
+		if err != nil {
+			cleanupTmps()
+			return result, fmt.Errorf("读不了输出文件夹：%s\n原因：%v", outFolder, err)
+		}
+		keep := map[string]bool{}
+		for _, tn := range tmpNames {
+			keep[filepath.Base(tn)] = true
+		}
+		removed := 0
+		for _, e := range entries {
+			if e.IsDir() || keep[e.Name()] {
+				continue // 只删文件，不删子文件夹和新分段临时文件
+			}
+			p := filepath.Join(outFolder, e.Name())
+			if ap, _ := filepath.Abs(p); strings.EqualFold(ap, absInput) {
+				continue
+			}
+			if err := os.Remove(p); err != nil {
+				cleanupTmps()
+				return result, fmt.Errorf("清空旧文件失败：%s\n原因：%v\n（文件可能正被别的程序占用，关掉它再试。）", p, err)
+			}
+			removed++
+		}
+		if removed > 0 {
+			opts.logf("已按你的选择清空输出文件夹里的 %d 个旧文件（子文件夹没动）。", removed)
+		}
+	}
+	for i, s := range segs {
+		target := filepath.Join(outFolder, names[i])
+		if _, err := os.Stat(target); err == nil {
+			opts.logf("覆盖已有文件：%s", names[i])
+		}
+		if err := os.Rename(tmpNames[i], target); err != nil {
+			cleanupTmps()
+			return result, fmt.Errorf("把分段文件改名为 %s 时失败：%v\n（同名文件可能正被别的程序占用，关掉它再试。）", names[i], err)
+		}
+		tmpNames[i] = ""
+		result.Files = append(result.Files, SegmentInfo{
+			FileName: names[i], ToolLabel: s.label, ToolName: s.name, Start: s.start, End: s.end, Lines: s.lines,
+		})
+	}
 
 	// ---------- 可选校验：拼回对比 ----------
 	if opts.Verify {
@@ -625,12 +853,16 @@ func Split(opts Options) (*Result, error) {
 			}
 			outPath := filepath.Join(wrapDir, wrapName)
 			for k := 2; ; k++ {
-				if _, err := os.Stat(outPath); os.IsNotExist(err) {
+				if _, err := os.Stat(outPath); os.IsNotExist(err) && !strings.EqualFold(outPath, absInput) {
 					break
 				}
 				outPath = filepath.Join(wrapDir, strings.TrimSuffix(wrapName, ext)+"_"+strconv.Itoa(k)+ext)
 			}
-			generated, reason, err := writeWrappedSegment(opts.InputPath, 0, headerEnd, sg.rawStart, sg.end, sg.label, sg.seq, names[i], outPath)
+			// 包装从已校验的分段文件读，不再打开可能已变化的源路径（A7）：
+			// 程序头在第一段文件开头，刀段在自己分段文件里（并入模式带偏移）。
+			headerFile := filepath.Join(outFolder, names[0])
+			bodyFile := filepath.Join(outFolder, names[i])
+			generated, reason, err := writeWrappedSegmentFiles(headerFile, 0, headerEnd, bodyFile, sg.rawStart-sg.start, sg.end-sg.start, sg.label, sg.seq, names[i], outPath)
 			switch {
 			case err != nil:
 				opts.logf("包装版 %s 没生成（原分段不受影响）：%v", wrapName, err)
@@ -644,21 +876,15 @@ func Split(opts Options) (*Result, error) {
 		}
 	}
 
-	// 写切点清单文件（不动任何 NC 字节）
+	// 写切点清单文件（不动任何 NC 字节；哈希用扫描时已校验的那份，不重读源文件）
 	if err := func() error {
-		h := sha256.New()
-		f, err := os.Open(opts.InputPath)
-		if err != nil {
-			return err
+		listPath := filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_切点清单.txt")
+		if ap, _ := filepath.Abs(listPath); strings.EqualFold(ap, absInput) {
+			return fmt.Errorf("切点清单文件名和源文件重名，为保护源文件没写清单")
 		}
-		if _, err := io.Copy(h, f); err != nil {
-			f.Close()
-			return err
-		}
-		f.Close()
 		var b strings.Builder
-		fmt.Fprintf(&b, "切点清单\n安全提示：分段不能直接单独上机，上机前核对程序头/坐标系/刀补/模态，先空运行确认。\n原文件：%s\n原文件 SHA-256：%x\n总行数：%d\n分段规则：%s\n切点数：%d\n分段数：%d（含程序头）\n\n",
-			opts.InputPath, h.Sum(nil), totalLines, presetName(opts.Preset), len(bounds), len(segs))
+		fmt.Fprintf(&b, "切点清单\n安全提示：分段不能直接单独上机，上机前核对程序头/坐标系/刀补/模态，先空运行确认。\n原文件：%s\n原文件 SHA-256：%s\n总行数：%d\n分段规则：%s\n切点数：%d\n分段数：%d（含程序头）\n\n",
+			opts.InputPath, scanHash, totalLines, presetName(opts.Preset), len(bounds), len(segs))
 		for i, sg := range segs {
 			desc := sg.label
 			if sg.name != "" {
@@ -705,31 +931,40 @@ func presetName(p int) string {
 
 var (
 	reModalG  = regexp.MustCompile(`(^|[^A-Z])G(54|55|56|57|58|59|20|21|90|91|17|18|19|40|41|42|43|49|80|98|99)([^0-9]|$)`)
-	reONumber = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+([^0-9]|$)`)
+	reONumber = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+\s*$`) // 只认纯程序号行，含代码的行不剔除
 	reG43     = regexp.MustCompile(`(^|[^A-Z])G43([^0-9]|$)`)
 	reToolNum = regexp.MustCompile(`^T([0-9]+)$`)
 )
 
-// writeWrappedSegment 生成单刀可上机包装版。安全原则：不猜模态——
-// 带上原程序头内容（去 %/O 号/BOM），程序头提取不到模态就不生成；
-// 段内 % 行和 O 程序号行剔除，全文件只有头尾两个 %；
-// G43 补在换刀行之后（段内已有 G43 不重复补）；段首没换刀指令就补 T<刀号> M06；
-// 没刀号不生成。插入行全 ASCII，避免 GBK 源文件乱码。只写新文件，不动原分段。
+// writeWrappedSegment 生成单刀可上机包装版（程序头和刀段在同一文件里）。
 func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int64, label string, seq int, segName, outPath string) (bool, string, error) {
+	return writeWrappedSegmentFiles(srcPath, headerStart, headerEnd, srcPath, start, end, label, seq, segName, outPath)
+}
+
+// writeWrappedSegmentFiles 同上，但程序头和刀段分别从两个文件读
+// （分割时从已校验的分段文件读，绑定同一份输入，A7）。
+// 安全原则：不猜模态——带上原程序头内容（去 %/O 号/BOM），程序头末态
+// 坐标系/单位/G90 不全就不生成；段内多次换刀、换刀刀号对不上、错误/宏/缺失
+// H 号、换刀同块运动、运动在换刀或 G43 之前，一律拒绝而不是猜（A2/A4/A5/A6）。
+// 段内 % 行和纯 O 程序号行（含注释的 O 号行）剔除，全文件只有头尾两个 %；
+// G43 缺失时补在换刀行之后；段首没换刀指令就补 T<刀号> M06；没刀号不生成。
+// 插入行全 ASCII，避免 GBK 源文件乱码。只写新文件，不动原分段。
+func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, bodyPath string, start, end int64, label string, seq int, segName, outPath string) (bool, string, error) {
 	m := reToolNum.FindStringSubmatch(label)
 	if m == nil {
 		return false, "这一段没有明确刀号（" + label + "），为安全不生成包装版", nil
 	}
 	toolDigits := m[1]
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return false, "", err
-	}
-	defer src.Close()
+	toolNum, _ := strconv.Atoi(toolDigits)
 
-	readLines := func(a, b int64) ([][]byte, error) {
+	readLines := func(path string, a, b int64) ([][]byte, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
 		var lines [][]byte
-		r := bufio.NewReaderSize(io.NewSectionReader(src, a, b-a), 256*1024)
+		r := bufio.NewReaderSize(io.NewSectionReader(f, a, b-a), 256*1024)
 		for {
 			line, rerr := r.ReadBytes('\n')
 			if len(line) > 0 {
@@ -743,41 +978,117 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 			}
 		}
 	}
-	headerLines, err := readLines(headerStart, headerEnd)
+	// checkG43 校验一块里的 G43/H 对应关系，返回拒绝理由（空=通过）
+	checkG43 := func(w blockWords) string {
+		if !w.hasG("43") {
+			return ""
+		}
+		if !w.hasH {
+			return "段内 G43 没有 H 刀补号，无法确认刀长补偿挂的是哪把刀，不生成，请手工核对"
+		}
+		if w.hMacro {
+			return "段内 G43 的 H 是宏变量，无法确认刀补号与刀号 T" + toolDigits + " 一致，不生成，请手工核对"
+		}
+		hn, err := strconv.Atoi(w.h)
+		if err != nil {
+			return "段内 G43 的 H 号看不懂（H" + w.h + "），无法确认刀补，不生成，请手工核对"
+		}
+		if hn != toolNum {
+			return "段内已有 G43 H" + w.h + "，与刀号 T" + toolDigits + " 不一致，不生成，请手工核对刀补号"
+		}
+		return ""
+	}
+
+	headerLines, err := readLines(headerPath, headerStart, headerEnd)
 	if err != nil {
 		return false, "", err
 	}
-	// 程序头去 BOM/%/O 号，并检查有没有实际模态
+	// 程序头去 BOM/%/O 号，按执行顺序跟踪模态末态（A5）
 	var keptHeader [][]byte
-	hasModal := false
+	var modal modalState
 	for i, line := range headerLines {
 		if i == 0 {
 			line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
 		}
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed == "%" || reONumber.MatchString(strings.ToUpper(trimmed)) {
+		if isPercentOrONumber(line) {
 			continue
 		}
-		if reModalG.Match(upperASCII(stripComments(line))) {
-			hasModal = true
+		w := parseBlock(line)
+		modal.apply(w)
+		if reason := checkG43(w); reason != "" {
+			return false, "原程序头里" + reason, nil
+		}
+		if len(findProgramEnd(line)) > 0 {
+			return false, "原程序头里有程序结束代码（M30/M02/M99），包装后会在刀段前结束，不生成，请手工核对程序头", nil
 		}
 		keptHeader = append(keptHeader, line)
 	}
-	if !hasModal {
-		return false, "原程序头里提取不到坐标系等模态（G54/G55/G20/G21 等），不猜、不生成，请手工补程序头", nil
+	if modal.offset == "" || strings.Contains(modal.offset, ".") || modal.unit == "" || modal.dist != "G90" {
+		return false, "原程序头模态不全（需要坐标系 G54-G59、单位 G20/G21、绝对坐标 G90 三样都有且程序头末尾仍有效），不猜、不生成，请手工补程序头", nil
 	}
-	bodyLines, err := readLines(start, end)
+	bodyLines, err := readLines(bodyPath, start, end)
 	if err != nil {
 		return false, "", err
 	}
-	hasG43, hasToolChange := false, false
+	if seq > 999 {
+		return false, "段号超过 999，包装程序号 O9xxx 会与前面重号，不生成，请分批处理", nil
+	}
+	// 预扫：段内有没有换刀、有没有 G43、M99/M98/GOTO
+	hasToolChange, bodyHasG43 := false, false
 	for _, line := range bodyLines {
-		upper := upperASCII(stripComments(line))
-		if reG43.Match(upper) {
-			hasG43 = true
-		}
-		if reM06.Match(upper) {
+		w := parseBlock(line)
+		if w.m06 {
 			hasToolChange = true
+		}
+		if w.hasG("43") {
+			bodyHasG43 = true
+		}
+		for _, p := range findProgramEnd(line) {
+			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
+				return false, "段内有 M99（子程序返回），改成 M01 会让子程序体顺延执行，不生成包装版", nil
+			}
+		}
+		if call := findSubCall(line); call != "" {
+			return false, "段内有 " + call + "（子程序调用/程序跳转），包装版里没有它调用的子程序，不生成包装版，请先展开子程序", nil
+		}
+	}
+	// 顺序检查：换刀次数/刀号、同块运动、G43 对应、首次运动时机（A2/A4/A6/B6）
+	changes := 0
+	seenChange := false
+	everEffectiveG43 := false
+	for _, line := range bodyLines {
+		w := parseBlock(line)
+		if w.m06 {
+			changes++
+			if changes > 1 {
+				return false, "段内有多次换刀，不是单刀段，第二次换刀后刀长补偿无法确认，不生成包装版，请换分段规则重新分割", nil
+			}
+			if w.toolMacro {
+				return false, "换刀行是宏刀号，无法确认与段刀号 T" + toolDigits + " 一致，不生成包装版", nil
+			}
+			if w.tool != "" && w.tool != label {
+				return false, "换刀行刀号 " + w.tool + " 与段刀号 " + label + " 不一致，不生成包装版，请核对分段", nil
+			}
+			if w.motion() {
+				return false, "换刀行同块带运动指令，运动会在刀长补偿之前执行，不生成，请手工拆行核对", nil
+			}
+			seenChange = true
+		}
+		if w.hasG("43") {
+			if reason := checkG43(w); reason != "" {
+				return false, reason, nil
+			}
+			if hasToolChange && !seenChange {
+				return false, "段内 G43 在换刀之前，补偿挂的是上一把刀，换刀后运动的刀长无法确认，不生成，请手工核对顺序", nil
+			}
+			everEffectiveG43 = true
+		} else if w.motion() {
+			if hasToolChange && !seenChange {
+				return false, "段内运动在换刀之前，用的还是上一把刀，不生成包装版，请核对分段", nil
+			}
+			if bodyHasG43 && !everEffectiveG43 {
+				return false, "段内运动在 G43 刀长补偿之前，不生成，请手工核对顺序", nil
+			}
 		}
 	}
 	eol := "\r\n"
@@ -829,25 +1140,15 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 		if err := writeLine("T" + toolDigits + " M06"); err != nil {
 			return fail(err)
 		}
-		if !hasG43 {
+		if !bodyHasG43 {
 			if err := writeLine("G43 H" + toolDigits + " (CHECK TOOL LENGTH OFFSET)"); err != nil {
 				return fail(err)
 			}
 		}
 	}
+	g43Inserted := bodyHasG43 || !hasToolChange
 	for _, line := range bodyLines {
-		for _, p := range findProgramEnd(line) {
-			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
-				tmp.Close()
-				os.Remove(tmpName)
-				return false, "段内有 M99（子程序返回），改成 M01 会让子程序体顺延执行，不生成包装版", nil
-			}
-		}
-	}
-	g43Inserted := hasG43 || !hasToolChange
-	for _, line := range bodyLines {
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed == "%" || reONumber.MatchString(strings.ToUpper(trimmed)) {
+		if isPercentOrONumber(line) {
 			continue // 段内 % / O 号剔除，全文件只有头尾两个 %
 		}
 		out := line
@@ -865,7 +1166,7 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 		if err := writeRaw(out); err != nil {
 			return fail(err)
 		}
-		if !g43Inserted && reM06.Match(upperASCII(stripComments(line))) {
+		if !g43Inserted && parseBlock(line).m06 {
 			// G43 补在换刀行之后，刀长补偿挂本把刀
 			if err := writeLine("G43 H" + toolDigits + " (CHECK TOOL LENGTH OFFSET)"); err != nil {
 				return fail(err)
@@ -873,7 +1174,7 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 			g43Inserted = true
 		}
 	}
-	for _, f := range []string{"G40 G49", "M05", "G91 G28 Z0", "G90", "M30", "%"} {
+	for _, f := range []string{"G80", "M09", "G40 G49", "M05", "G91 G28 Z0", "G90", "M30", "%"} {
 		if err := writeLine(f); err != nil {
 			return fail(err)
 		}
@@ -901,13 +1202,16 @@ func displayLine(line []byte) string {
 	return t
 }
 
-// scan 第一遍扫描：返回分段点列表和总行数。流式逐行读，内存只占一行。
-func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) {
+// scan 第一遍扫描：返回分段点列表、总行数和实际扫到的字节流 SHA-256。
+// 流式逐行读，内存只占一行（超长行整行识别，不截断，C2）；
+// 字节流哈希与扫描前哈希比对，能发现扫描中改了又恢复的情形（C1）。
+func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, fmt.Errorf("打不开源文件：%v\n（文件可能正被别的程序占用。）", err)
+		return nil, 0, "", fmt.Errorf("打不开源文件：%v\n（文件可能正被别的程序占用。）", err)
 	}
 	defer f.Close()
+	streamHash := sha256.New()
 
 	r := bufio.NewReaderSize(f, 256*1024)
 	var bounds []boundary
@@ -932,7 +1236,6 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 		commentHasTool = false
 	}
 
-	const detectCap = 64 * 1024 // 超过这个长度的行不可能是换刀行，不再攒内容识别
 	var lineBuf []byte
 	var lineLen int64
 
@@ -1001,14 +1304,8 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 		frag, err := r.ReadSlice('\n')
 		if len(frag) > 0 {
 			lineLen += int64(len(frag))
-			if len(lineBuf) < detectCap {
-				room := detectCap - len(lineBuf)
-				if len(frag) <= room {
-					lineBuf = append(lineBuf, frag...)
-				} else {
-					lineBuf = append(lineBuf, frag[:room]...)
-				}
-			}
+			streamHash.Write(frag)
+			lineBuf = append(lineBuf, frag...) // 整行识别，不截断（C2）
 		}
 		switch err {
 		case nil: // 读到完整一行（含 \n）
@@ -1022,9 +1319,9 @@ func scan(path string, m *matcher, onRead func(int64)) ([]boundary, int, error) 
 			if onRead != nil {
 				onRead(offset)
 			}
-			return bounds, lineNo, nil
+			return bounds, lineNo, hex.EncodeToString(streamHash.Sum(nil)), nil
 		default:
-			return nil, 0, fmt.Errorf("读取源文件时出错：%v", err)
+			return nil, 0, "", fmt.Errorf("读取源文件时出错：%v", err)
 		}
 	}
 }

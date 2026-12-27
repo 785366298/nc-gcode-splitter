@@ -325,7 +325,7 @@ func runGUI() {
 	winH := int(rc.bottom - rc.top)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
-		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.7.2")),
+		wsExAcceptFiles, u16ptr(className), u16ptr(u16("CNC G代码分割工具 v1.9.1")),
 		wsOverlappedWindow,
 		0x80000000, 0x80000000, uintptr(winW), uintptr(winH), // CW_USEDEFAULT
 		0, 0, hInst, 0)
@@ -362,7 +362,7 @@ func label(text string, x, y, w, h int, font uintptr, hint bool) uintptr {
 var presetHints = []string{
 	"认 T01 M06、T1M6、N10 T03 M06、单独 M06；纯 T 行的下一行是 M06 也算一把刀。注释里的 M06 不算。",
 	"每行只要以 T 刀号开头就切一刀（适合没有 M06、只靠 T 行换刀的程序）。",
-	"只在 M06 / M6 行切分，T 行留在上一段里。",
+	"只认单独的 M06 / M6 行切分；紧挨着的纯 T 行归新段（给出刀号），同行带 T 或运动的 M06 不切。",
 	"在右边框里填关键词，行里包含它就切一刀（不分大小写），例如 TOOL CALL。",
 	"在右边框里填正则，例如 (?i)^\\s*T\\d+\\s*M0?6 ；可用 (?P<tool>\\d+) 指定刀号。",
 }

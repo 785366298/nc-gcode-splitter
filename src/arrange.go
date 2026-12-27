@@ -1,8 +1,8 @@
 package main
 
 // 分段排序/合并核心：把 NC 文件按刀具拆成条目，条目可任意排序、左右分配，
-// 保存时按条目顺序拼接字节区间；除程序结束处理（中间 M30/M02 改 M01、含 M99 拒绝保存、
-// 结尾统一 M30）和剔除中间 %/O 程序号行外，其余内容逐字节原样。
+// 保存时程序头强制最前、其余按条目顺序拼接字节区间；除程序结束处理（中间 M30/M02 改 M01、
+// 含 M99/M98/GOTO 拒绝保存、结尾统一 M30）和剔除中间 %/纯 O 程序号行外，其余内容逐字节原样。
 
 import (
 	"bufio"
@@ -29,6 +29,7 @@ type SegmentItem struct {
 	Start      int64
 	End        int64
 	Lines      int
+	HasHeader  bool // 程序头并入模式下含程序头的首段（排序后不能落到运动之后，B5）
 }
 
 // Display 条目在列表框里显示的文字。
@@ -62,18 +63,28 @@ func ParseSegments(path string, preset int, custom string, toolComment bool, hea
 	if err != nil {
 		return nil, err
 	}
-	bounds, totalLines, err := scan(path, m, nil)
+	// 先算哈希再扫描、扫完复算比对：防扫描与哈希之间文件被改，
+	// 旧切点配上新内容哈希，之后保存校验反而通过（H5 竞态）。
+	hash, err := fileHash(path)
 	if err != nil {
 		return nil, err
+	}
+	bounds, totalLines, scannedHash, err := scan(path, m, nil)
+	if err != nil {
+		return nil, err
+	}
+	hashAfter, err := fileHash(path)
+	if err != nil {
+		return nil, err
+	}
+	// 实际扫到的字节流也要与哈希一致，防扫描中改了又恢复（C1）
+	if hashAfter != hash || scannedHash != hash {
+		return nil, fmt.Errorf("文件 %s 在读取过程中被改动了，已停止拆分。\n请等文件写完后重新拖入。", filepath.Base(path))
 	}
 	if len(bounds) == 0 {
 		return nil, fmt.Errorf("文件 %s 里没有识别到换刀行，拆不出刀具分段。\n可以回主窗口换一种分段规则再拖进来。", filepath.Base(path))
 	}
 	size := info.Size()
-	hash, err := fileHash(path)
-	if err != nil {
-		return nil, err
-	}
 	var items []SegmentItem
 	first := bounds[0]
 	if first.start > 0 && headerMode == HeaderSeparate {
@@ -96,6 +107,7 @@ func ParseSegments(path string, preset int, custom string, toolComment bool, hea
 		items = append(items, SegmentItem{
 			SourcePath: path, SourceSize: size, SourceHash: hash, Label: b.label, Name: b.name,
 			Start: start, End: end, Lines: endLine - startLine + 1,
+			HasHeader: i == 0 && headerMode == HeaderMerge && first.start > 0,
 		})
 	}
 	return items, nil
@@ -123,16 +135,12 @@ func MoveItem(left, right []SegmentItem, fromSide, fromIndex, toSide, toIndex in
 	return l, r
 }
 
-// SortItemsByTool 按刀号升序排条目，程序头固定在最前。
+// SortItemsByTool 按刀号升序排条目，所有程序头固定在最前（保持原相对顺序），
+// 不能让第二个程序头的模态行落到运动之后（C4）。
 func SortItemsByTool(items []SegmentItem) {
-	headerSeen := false
 	num := func(label string) int {
 		if label == "程序头" {
-			if !headerSeen {
-				headerSeen = true
-				return -1 // 只有第一个程序头置顶，其余程序头沉底防模态行串到开头
-			}
-			return 999998
+			return -1
 		}
 		if strings.HasPrefix(label, "T#") {
 			if n, err := strconv.Atoi(label[2:]); err == nil {
@@ -146,7 +154,7 @@ func SortItemsByTool(items []SegmentItem) {
 		}
 		return 999999
 	}
-	// 先按原顺序给每个条目定号（多程序头判定依赖原顺序），再稳定排序
+	// 先给每个条目定号，再稳定排序
 	nums := make([]int, len(items))
 	for i, it := range items {
 		nums[i] = num(it.Label)
@@ -164,6 +172,9 @@ func SortItemsByTool(items []SegmentItem) {
 			return tags[i].num < tags[j].num
 		}
 		a, b := tags[i].it, tags[j].it
+		if a.Label == "程序头" && b.Label == "程序头" {
+			return false // 程序头之间保持原相对顺序，不按来源/位置重排
+		}
 		if a.SourcePath != b.SourcePath {
 			return a.SourcePath < b.SourcePath
 		}
@@ -310,21 +321,183 @@ func forEachItemLine(items []SegmentItem, fn func(line []byte, globalLine int64,
 	return nil
 }
 
-var reONumberLine = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+([^0-9]|$)`)
+var reONumberPrefix = regexp.MustCompile(`^(N[0-9]+\s*)?O[0-9]+`)
 
+// isPercentOrONumber 只认 % 行和纯 O 程序号行（O 号后只允许注释/空白）。
+// O200 G00 X99 这种 O 号后带代码的行不算：整行原样保留，
+// 不能剔除丢代码、也不能当首个 O 号提升到文件开头改顺序（H4）。
 func isPercentOrONumber(line []byte) bool {
+	// 来源开头的 BOM 不影响识别（B1）：BOM+% / BOM+O号 仍是 %/O 号行
+	line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
 	trimmed := strings.TrimSpace(string(line))
-	return trimmed == "%" || reONumberLine.MatchString(strings.ToUpper(trimmed))
+	if trimmed == "%" {
+		return true
+	}
+	loc := reONumberPrefix.FindIndex(upperASCII([]byte(trimmed)))
+	if loc == nil {
+		return false
+	}
+	rest := stripComments([]byte(trimmed[loc[1]:]))
+	return len(bytes.TrimSpace(rest)) == 0
+}
+
+// findSubCall 找一行里的子程序调用 M98 / 跳转 GOTO（注释里的不算，M980 不算）。
+// 返回找到的代码名，没找到返回空。重排后调用/跳转目标可能失效（M4）。
+func findSubCall(line []byte) string {
+	code := upperASCII(stripComments(line))
+	for i := 0; i < len(code); i++ {
+		if i > 0 && isLetter(code[i-1]) {
+			continue // 前面是字母的是别的词（如宏变量名），不算独立代码
+		}
+		if code[i] == 'M' && i+2 < len(code) && code[i+1] == '9' && code[i+2] == '8' &&
+			(i+3 >= len(code) || code[i+3] < '0' || code[i+3] > '9') {
+			return "M98"
+		}
+		if bytes.HasPrefix(code[i:], []byte("GOTO")) {
+			return "GOTO"
+		}
+	}
+	return ""
+}
+
+// verifySourcesUnchanged 复算每个来源文件的哈希与条目记录比对，
+// 防保存写入期间源文件被同大小改动、写出的内容新旧混杂（H5）。
+func verifySourcesUnchanged(items []SegmentItem) error {
+	seen := map[string]bool{}
+	for _, it := range items {
+		if it.SourceHash == "" || seen[it.SourcePath+"\x00"+it.SourceHash] {
+			continue
+		}
+		seen[it.SourcePath+"\x00"+it.SourceHash] = true
+		h, err := fileHash(it.SourcePath)
+		if err != nil {
+			return err
+		}
+		if h != it.SourceHash {
+			return fmt.Errorf("来源文件 %s 在保存过程中被改动了，已停止保存，没写完的临时文件已删除。\n请把条目删掉重新拖入该文件。", filepath.Base(it.SourcePath))
+		}
+	}
+	return nil
+}
+
+// checkModalConflict 多来源合并的模态冲突检查（A1）。
+// 先算每个来源程序头的末态模态，再按保存顺序（程序头已置顶）模拟有效模态：
+// 刀段首次运动时，若它没在运动前自己重设某组模态、而当前有效值与它来源
+// 程序头末态不一致，说明置顶的别的程序头把它带偏了，拒绝保存。
+// 没有来源程序头在列表里的刀段不查（模态由用户在机床上负责，与原行为一致）。
+func checkModalConflict(items []SegmentItem) error {
+	headerModal := map[string]modalState{}
+	key := func(it SegmentItem) string { return it.SourcePath + "\x00" + it.SourceHash }
+	// 第一遍：各来源程序头末态
+	curHeader := -1
+	var curModal modalState
+	flushHeader := func() {
+		if curHeader >= 0 {
+			headerModal[key(items[curHeader])] = curModal
+		}
+	}
+	err := forEachItemLine(items, func(line []byte, _ int64, itemIndex int) error {
+		if items[itemIndex].Label != "程序头" {
+			return nil
+		}
+		if itemIndex != curHeader {
+			flushHeader()
+			curHeader = itemIndex
+			curModal = modalState{}
+		}
+		curModal.apply(parseBlock(line))
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	flushHeader()
+	if len(headerModal) == 0 {
+		return nil
+	}
+	// 第二遍：按保存顺序模拟，刀段首次运动时核对
+	var cur modalState
+	curItem := -1
+	prevItem := -1
+	var itemSet modalState // 本段运动前自己设过的模态
+	checked := false
+	return forEachItemLine(items, func(line []byte, _ int64, itemIndex int) error {
+		it := items[itemIndex]
+		if itemIndex != curItem {
+			prevItem = curItem
+			curItem = itemIndex
+			itemSet = modalState{}
+			checked = false
+		}
+		w := parseBlock(line)
+		cur.apply(w)
+		itemSet.apply(w)
+		if it.Label == "程序头" || it.HasHeader || checked || !w.motion() {
+			return nil
+		}
+		checked = true
+		// 前一段是同来源刀段时，模态顺延是原程序的正常 carryover，不查；
+		// 只查被置顶的异源程序头或异源刀段带偏的情形。
+		if prevItem >= 0 && items[prevItem].Label != "程序头" && key(items[prevItem]) == key(it) {
+			return nil
+		}
+		expected, ok := headerModal[key(it)]
+		if !ok {
+			return nil
+		}
+		for _, g := range []struct{ name, want, got, self string }{
+			{"坐标系", expected.offset, cur.offset, itemSet.offset},
+			{"单位", expected.unit, cur.unit, itemSet.unit},
+			{"距离方式", expected.dist, cur.dist, itemSet.dist},
+		} {
+			if g.want != "" && g.self == "" && g.got != g.want {
+				return fmt.Errorf("不同来源的程序头模态冲突：%s 的刀段 %s 原本在%s %s 下加工，但合并保存后它首次运动前有效%s变成了 %s（被置顶的别的程序头带偏），有撞机风险，已停止保存。\n请把两个程序分开保存，或在该刀段运动前手工重设%s后重新拖入。", filepath.Base(it.SourcePath), it.Label, g.name, g.want, g.name, g.got, g.name)
+			}
+		}
+		return nil
+	})
 }
 
 // WriteSegments 按条目顺序拼接字节区间成新文件，并做程序结束处理：
-// 中间所有 M30/M02/M2 改 M01（含 M99 拒绝保存），结尾统一 M30（原文件有 % 的结尾补 %）；
-// 段内 % 行和 O 程序号行剔除（机床读到中间 % 会提前结束）；
+// 程序头条目强制稳定移到最前面（模态行不能落到运动之后，C4）；
+// 中间所有 M30/M02/M2 改 M01（含 M99/M98/GOTO 拒绝保存），结尾统一 M30（原文件有 % 的结尾补 %）；
+// 段内 % 行和纯 O 程序号行剔除（机床读到中间 % 会提前结束；O 号带代码的行整行保留）；
 // 段间缺换行自动补，中间 BOM 剔除；注释里的程序结束不动。
 // 拒绝覆盖来源原文件（大小写不敏感+SameFile）；先写临时文件校验再改名。
 func WriteSegments(items []SegmentItem, outPath string) error {
 	if len(items) == 0 {
 		return fmt.Errorf("列表是空的，没有可保存的分段。")
+	}
+	// 程序头强制最前（稳定，保持程序头之间和其余条目之间的原相对顺序），不改调用方的列表
+	ordered := make([]SegmentItem, 0, len(items))
+	for _, it := range items {
+		if it.Label == "程序头" {
+			ordered = append(ordered, it)
+		}
+	}
+	for _, it := range items {
+		if it.Label != "程序头" {
+			ordered = append(ordered, it)
+		}
+	}
+	items = ordered
+	// B5：程序头并入第一段时，含头的首段若排在别的刀段之后，初始化会落在
+	// 运动之后，明确拒绝保存（不自动拆头、不猜）。
+	seenTool := false
+	for _, it := range items {
+		if it.Label == "程序头" {
+			continue
+		}
+		if it.HasHeader && seenTool {
+			return fmt.Errorf("有一段是「程序头并入第一段」的含头首段（%s %s），现在排在别的刀段后面，保存后程序头初始化会落在运动之后，有撞机风险，已停止保存。\n请把它移到最前面，或改用「程序头单独一段」重新拖入。", it.Label, filepath.Base(it.SourcePath))
+		}
+		seenTool = true
+	}
+	// A1：多来源合并时程序头全置顶可能让首刀用上另一来源的坐标系/单位/距离方式。
+	// 按保存顺序模拟有效模态：刀段首次运动前若没自己重设、且与它来源程序头
+	// 末态不一致，明确拒绝；同模态合并和刀段自带重设的不受影响。
+	if err := checkModalConflict(items); err != nil {
+		return err
 	}
 	absOut, err := filepath.Abs(outPath)
 	if err != nil {
@@ -352,20 +525,29 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	lastEndOrdinal := -1
 	codeAfter := false
 	sawPercent := false
+	sawBOM := false
 	sawCode := false
 	sawM99 := false
+	sawSubCall := ""
 	firstONumber := ""
 	detectedEol := []byte("\r\n")
 	scanErr := forEachItemLine(items, func(line []byte, globalLine int64, _ int) error {
 		if bytes.HasSuffix(line, []byte("\n")) && !bytes.HasSuffix(line, []byte("\r\n")) {
 			detectedEol = []byte("\n")
 		}
-		if strings.TrimSpace(string(line)) == "%" {
+		if bytes.HasPrefix(line, []byte{0xEF, 0xBB, 0xBF}) {
+			sawBOM = true
+		}
+		if strings.TrimSpace(string(bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF}))) == "%" {
 			sawPercent = true
 		}
+		if sawSubCall == "" {
+			sawSubCall = findSubCall(line)
+		}
 		if isPercentOrONumber(line) {
-			if firstONumber == "" && strings.TrimSpace(string(line)) != "%" {
-				firstONumber = strings.TrimSpace(string(line))
+			trimmed := strings.TrimSpace(string(bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})))
+			if firstONumber == "" && trimmed != "%" {
+				firstONumber = trimmed
 			}
 			return nil
 		}
@@ -396,6 +578,9 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	}
 	if sawM99 {
 		return fmt.Errorf("选中的分段里有 M99（子程序返回）。M99 改成 M01 会让子程序体顺延执行，有撞机风险，已停止保存。\n请确认这是主程序，或把 M99 段单独处理后再保存。")
+	}
+	if sawSubCall != "" {
+		return fmt.Errorf("选中的分段里有 %s（子程序调用/程序跳转）。分段重排、合并后调用和跳转的目标可能失效，有撞机风险，已停止保存。\n请先把子程序展开成普通代码，或单独处理这段后再保存。", sawSubCall)
 	}
 	if !sawCode {
 		return fmt.Errorf("选中的分段里没有实际代码（只有 %% 或空行），没有保存。")
@@ -428,6 +613,11 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 			return nil
 		}
 		headerWritten = true
+		if sawBOM {
+			if err := write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
+				return err
+			}
+		}
 		if sawPercent {
 			if err := write(append([]byte("%"), eol...)); err != nil {
 				return err
@@ -462,11 +652,8 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 			}
 			prevItem = itemIndex
 		}
-		out := line
-		// BOM 只允许在文件最开头，中间的剔除
-		if written > 0 {
-			out = bytes.TrimPrefix(out, []byte{0xEF, 0xBB, 0xBF})
-		}
+		// BOM 只在文件最开头保留一次（writeHeader 已写），行内的都剔除（B1）
+		out := bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
 		if pos := findProgramEnd(out); len(pos) > 0 {
 			buf := append([]byte{}, out...)
 			for ord := len(pos) - 1; ord >= 0; ord-- {
@@ -510,6 +697,11 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("写文件失败：%v", err)
+	}
+	// 写完再验一遍来源哈希：写入期间源文件被改就删临时文件、不交付新旧混杂的内容
+	if err := verifySourcesUnchanged(items); err != nil {
+		os.Remove(tmpName)
+		return err
 	}
 	if st, err := os.Stat(tmpName); err != nil || st.Size() != written {
 		os.Remove(tmpName)

@@ -36,6 +36,11 @@ var (
 	procSetFocus             = user32.NewProc("SetFocus")
 	procIsWindow             = user32.NewProc("IsWindow")
 	procDeleteObject         = gdi32.NewProc("DeleteObject")
+	procCreateSolidBrush     = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen            = gdi32.NewProc("CreatePen")
+	procSelectObject         = gdi32.NewProc("SelectObject")
+	procRoundRect            = gdi32.NewProc("RoundRect")
+	procDrawTextW            = user32.NewProc("DrawTextW")
 )
 
 const (
@@ -68,6 +73,8 @@ const (
 	wsMinimizeBox    = 0x00020000
 	ssRight          = 0x0002
 	ssCenter         = 0x0001
+	ssOwnerDraw      = 0x000D
+	wmDrawItem       = 0x002B
 )
 
 // 控件 ID：每栏一组（base + side*100 + kind），中间列和状态栏单独编号
@@ -92,6 +99,7 @@ const (
 	idMidSelLeft
 	idMidUndo
 	idBottomStatus
+	idDropHint
 )
 
 func ctrlID(side, kind int) int { return 2000 + side*100 + kind }
@@ -99,6 +107,7 @@ func ctrlID(side, kind int) int { return 2000 + side*100 + kind }
 type point struct{ x, y int32 }
 
 var (
+	dropCardFonts  [3]uintptr // 拖放卡片：图标/标题/正文字体
 	arrangeHwnd    uintptr
 	arrangeCtrl    = map[int]uintptr{}
 	arrangeItems   [2][]SegmentItem // 0=A栏(左) 1=B栏(右)
@@ -304,6 +313,52 @@ func buttonProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) 
 	return r
 }
 
+type drawItemStruct struct {
+	ctlType    uint32
+	ctlID      uint32
+	itemID     uint32
+	itemAction uint32
+	itemState  uint32
+	hwndItem   uintptr
+	hDC        uintptr
+	rcItem     rect
+	itemData   uintptr
+}
+
+// drawDropCard 自绘中间列的拖放提示卡片：浅蓝底、蓝色虚线圆角边框、
+// 大箭头 + 粗标题 + 说明，比原来的小灰框醒目得多。
+func drawDropCard(lParam unsafe.Pointer) {
+	dis := (*drawItemStruct)(unsafe.Pointer(lParam))
+	hdc := dis.hDC
+	rc := dis.rcItem
+	brush, _, _ := procCreateSolidBrush.Call(0x00FEEADB)           // 浅蓝 RGB(219,234,254)
+	pen, _, _ := procCreatePen.Call(1, uintptr(sc(2)), 0x00EB6325) // PS_DASH，蓝 RGB(37,99,235)
+	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
+	oldPen, _, _ := procSelectObject.Call(hdc, pen)
+	procRoundRect.Call(hdc, uintptr(rc.left+1), uintptr(rc.top+1), uintptr(rc.right-1), uintptr(rc.bottom-1),
+		uintptr(sc(16)), uintptr(sc(16)))
+	procSelectObject.Call(hdc, oldBrush)
+	procSelectObject.Call(hdc, oldPen)
+	procDeleteObject.Call(brush)
+	procDeleteObject.Call(pen)
+	procSetBkMode.Call(hdc, 1) // TRANSPARENT
+	line := func(text string, font uintptr, color uintptr, y, h int) {
+		oldFont, _, _ := procSelectObject.Call(hdc, font)
+		procSetTextColor.Call(hdc, color)
+		r := rect{rc.left + int32(sc(4)), rc.top + int32(sc(y)), rc.right - int32(sc(4)), rc.top + int32(sc(y+h))}
+		procDrawTextW.Call(hdc, u16ptr(u16(text)), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x0001|0x0020) // DT_CENTER|DT_SINGLELINE
+		procSelectObject.Call(hdc, oldFont)
+	}
+	blue := uintptr(0x00EB6325)
+	dark := uintptr(0x00514137) // RGB(55,65,81)
+	line("↓", dropCardFonts[0], blue, 16, 46)
+	line("拖入 NC 文件", dropCardFonts[1], blue, 70, 28)
+	line("拖到 A 栏或 B 栏", dropCardFonts[2], dark, 108, 22)
+	line("自动按刀具分段", dropCardFonts[2], dark, 132, 22)
+	line("条目可拖动排序", dropCardFonts[2], dark, 156, 22)
+	line("也可点「添加 NC」", dropCardFonts[2], 0x009A8A7A, 186, 20)
+}
+
 func buildArrangeControls() {
 	font := makeFont(10, false)
 	arrangeFont = font
@@ -360,8 +415,10 @@ func buildArrangeControls() {
 	for i, b := range midBtns {
 		arrControl("BUTTON", b.text, wsChild|wsVisible|wsTabStop|bsPushButton, 0, midX, 208+i*54, 124, 40, b.id, font)
 	}
-	dropHint := arrControl("STATIC", "拖入 .nc\r\n自动分段\r\n拖动排序", wsChild|wsVisible|ssCenter|wsBorder, 0, midX, 500, 124, 76, 0, fontHint)
-	hintHwnds[dropHint] = true
+	// 拖放提示卡片：大号蓝色虚线框（自绘，见 drawDropCard），与列表等高对齐
+	dropCardFonts = [3]uintptr{makeFont(26, true), makeFont(12, true), makeFont(10, false)}
+	arrangeFonts = append(arrangeFonts, dropCardFonts[:]...)
+	arrControl("STATIC", "", wsChild|wsVisible|ssOwnerDraw, 0, midX, 436, 124, 216, idDropHint, 0)
 
 	// 底部状态栏
 	arrControl("STATIC", "", wsChild|wsVisible, 0, 16, 712, 660, 20, idBottomStatus, fontHint)
@@ -580,7 +637,7 @@ func droppedFiles(hDrop uintptr) []string {
 	return paths
 }
 
-func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintptr) {
+func arrangeWndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam unsafe.Pointer) (ret uintptr) {
 	defer func() {
 		if r := recover(); r != nil {
 			ret = 0
@@ -674,9 +731,14 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 				"保存完成", mbOK|mbIconInfo)
 		}
 		return 0
+	case wmDrawItem:
+		if wParam == idDropHint {
+			drawDropCard(lParam)
+			return 1
+		}
 	case wmCtlColorStatic:
 		procSetBkMode.Call(wParam, 1) // TRANSPARENT
-		if hintHwnds[lParam] {
+		if hintHwnds[uintptr(lParam)] {
 			procSetTextColor.Call(wParam, 0x00707070)
 		}
 		brush, _, _ := procGetSysColorBrush.Call(5)
@@ -719,7 +781,7 @@ func arrangeWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) (ret uintp
 		arrangeCtrl = map[int]uintptr{}
 		return 0
 	}
-	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, uintptr(lParam))
 	return r
 }
 

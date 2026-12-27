@@ -79,7 +79,7 @@ func TestWrapSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := string(wrapped)
-	for _, want := range []string{"%\nO9001\n", "G90 G55 G17 G40 G49 G80 G20", "T20 M06\nG43 H20", "M01\n", "G40 G49\nM05\nG91 G28 Z0\nG90\nM30\n%\n"} {
+	for _, want := range []string{"%\nO9001\n", "G90 G55 G17 G40 G49 G80 G20", "T20 M06\nG43 H20", "M01\n", "G80\nM09\nG40 G49\nM05\nG91 G28 Z0\nG90\nM30\n%\n"} {
 		if !strings.Contains(w, want) {
 			t.Fatalf("包装版缺 %q:\n%s", want, w)
 		}
@@ -156,5 +156,39 @@ func TestWrapM99Refused(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(logs, "\n"), "M99") {
 		t.Fatalf("日志应说明 M99 拒绝原因: %v", logs)
+	}
+}
+
+func TestWrapAuditRefusals(t *testing.T) {
+	cases := []struct{ name, content string }{
+		{"换刀同块运动", "%\nO1\nG90 G54 G21\nT20 M06 G00 X1\nM30\n%\n"},
+		{"错误G43H号", "%\nO1\nG90 G54 G21\nT20 M06\nG00 X1\nG43 H99\nM30\n%\n"},
+		{"程序头只有G90", "%\nO1\nG90\nT20 M06\nG00 X1\nM30\n%\n"},
+		{"程序头含M30", "%\nO1\nG90 G54 G21\nM30\nT20 M06\nG00 X1\nM30\n%\n"},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "p.nc")
+		os.WriteFile(src, []byte(c.content), 0o644)
+		_, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetToolChange, HeaderMode: HeaderSeparate, Verify: true, WrapSafe: true})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "p_可上机", "001_T20_可上机.nc")); !os.IsNotExist(err) {
+			t.Fatalf("%s 不应生成包装版", c.name)
+		}
+	}
+}
+
+func TestM06OnlyStandalone(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "p.nc")
+	os.WriteFile(src, []byte("G00 M06 X1\nG00 X2\nM06\nG00 X3\n"), 0o644)
+	res, err := Split(Options{InputPath: src, OutputDir: dir, Preset: PresetM06Only, HeaderMode: HeaderSeparate, Verify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ToolCount != 1 {
+		t.Fatalf("只认M06应只在单独M06行切1段，得到 %d", res.ToolCount)
 	}
 }

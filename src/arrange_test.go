@@ -283,3 +283,123 @@ func TestM990NotRefused(t *testing.T) {
 		t.Fatalf("M990 应原样保留: %q", got)
 	}
 }
+
+// C4：程序头被拖到刀段后面，保存时强制移到最前面，模态行不能落到运动之后。
+func TestWriteHeaderForcedFirst(t *testing.T) {
+	p := writeTemp(t, "h.nc", "%\nO1\nG90 G54 G21\nT20 M06\nG00 X1\nM30\n%\n")
+	items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].Label != "程序头" {
+		t.Fatalf("条目不对: %+v", items)
+	}
+	items[0], items[1] = items[1], items[0] // 模拟把程序头拖到刀段后
+	out := filepath.Join(t.TempDir(), "out.nc")
+	if err := WriteSegments(items, out); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(out)
+	want := "%\nO1\nG90 G54 G21\nT20 M06\nG00 X1\nM30\n%\n"
+	if string(got) != want {
+		t.Fatalf("程序头应强制最前:\n得到 %q\n期望 %q", got, want)
+	}
+	if items[0].Label != "T20" {
+		t.Fatal("WriteSegments 不应改动调用方的条目顺序")
+	}
+}
+
+// C4：升序时所有程序头都置顶并保持原相对顺序，第二个不再沉底。
+func TestSortMultiHeadersFirst(t *testing.T) {
+	items := []SegmentItem{
+		{Label: "T20", SourcePath: "a.nc", Start: 100},
+		{Label: "程序头", SourcePath: "b.nc", Start: 0},
+		{Label: "T01", SourcePath: "a.nc", Start: 50},
+		{Label: "程序头", SourcePath: "a.nc", Start: 0},
+	}
+	SortItemsByTool(items)
+	got := []string{items[0].SourcePath, items[1].SourcePath, items[2].Label, items[3].Label}
+	want := []string{"b.nc", "a.nc", "T01", "T20"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("多程序头升序不对: %v 期望 %v", got, want)
+		}
+	}
+}
+
+// H4：O 号后带代码的行整行保留，不剔除、不提升到开头；纯 O 号带注释仍按程序号行处理。
+func TestWriteONumberWithCodeKept(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"中间O号带代码保留", "%\nO1\nT01 M06\nM30\nO200 G00 X99\nT02 M06\nM30\n%\n",
+			"%\nO1\nT01 M06\nM01\nO200 G00 X99\nT02 M06\nM30\n%\n"},
+		{"首个O号带代码不提升不丢", "O200 G00 X99\nT01 M06\nM30\n",
+			"O200 G00 X99\nT01 M06\nM30\n"},
+		{"纯O号带注释仍保留在开头", "%\nO1 (PROG)\nT01 M06\nM30\n%\n",
+			"%\nO1 (PROG)\nT01 M06\nM30\n%\n"},
+		{"纯O号带分号注释", "%\nO1 ;PROG\nT01 M06\nM30\n%\n",
+			"%\nO1 ;PROG\nT01 M06\nM30\n%\n"},
+	}
+	for _, c := range cases {
+		p := writeTemp(t, "o.nc", c.in)
+		items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+		if err != nil {
+			t.Fatalf("%s 解析失败: %v", c.name, err)
+		}
+		out := filepath.Join(t.TempDir(), "out.nc")
+		if err := WriteSegments(items, out); err != nil {
+			t.Fatalf("%s 保存失败: %v", c.name, err)
+		}
+		got, _ := os.ReadFile(out)
+		if string(got) != c.want {
+			t.Fatalf("%s:\n得到 %q\n期望 %q", c.name, got, c.want)
+		}
+	}
+}
+
+// M4：含 M98/GOTO 拒绝保存；注释里的不拒绝；M980 不误判。
+func TestWriteSubCallRefused(t *testing.T) {
+	for _, in := range []string{
+		"T01 M06\nM98 P9000\nM30\n",
+		"T01 M06\nGOTO10\nN10 G00 X1\nM30\n",
+		"T01 M06\ngoto 10\nM30\n",
+	} {
+		p := writeTemp(t, "s.nc", in)
+		items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteSegments(items, filepath.Join(t.TempDir(), "o.nc")); err == nil {
+			t.Fatalf("含子程序调用/跳转应拒绝保存: %q", in)
+		}
+	}
+	for _, in := range []string{
+		"T01 M06\n(M98 P9000 注释)\nG00 X1 ;GOTO10\nM30\n",
+		"T01 M06\nM980\nM30\n",
+	} {
+		p := writeTemp(t, "s.nc", in)
+		items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "o.nc")
+		if err := WriteSegments(items, out); err != nil {
+			t.Fatalf("注释里的 M98/GOTO 或 M980 不应拒绝: %q 原因 %v", in, err)
+		}
+	}
+}
+
+// H5：来源复验——文件没改通过，同大小改动检出。
+func TestVerifySourcesUnchanged(t *testing.T) {
+	p := writeTemp(t, "v.nc", "T01 M06\nG00 X1\nM30\n")
+	items, err := ParseSegments(p, PresetToolChange, "", true, HeaderSeparate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySourcesUnchanged(items); err != nil {
+		t.Fatalf("文件没改应通过复验: %v", err)
+	}
+	os.WriteFile(p, []byte("T01 M06\nG00 X9\nM30\n"), 0o644)
+	if err := verifySourcesUnchanged(items); err == nil {
+		t.Fatal("同大小改动应被来源复验检出")
+	}
+}
