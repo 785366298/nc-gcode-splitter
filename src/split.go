@@ -143,10 +143,7 @@ func toolLabel(digits string) string {
 	if err != nil {
 		return "T" + digits
 	}
-	if n < 100 {
-		return fmt.Sprintf("T%02d", n)
-	}
-	return "T" + digits
+	return fmt.Sprintf("T%02d", n) // T0100 与 T100 是同一把刀，标签按数值归一（S8）
 }
 
 // extractTool 从一行（已去注释、已大写）里提取刀号标签，没有返回 ""。
@@ -174,12 +171,17 @@ type blockWords struct {
 	hasH      bool
 	h         string // H 后数字原文；宏/缺失时为空
 	hMacro    bool
-	axis      bool // 有带值的轴字 X/Y/Z/A/B/C/U/V/W
+	axis      bool   // 有带值的轴字 X/Y/Z/A/B/C/U/V/W
+	p         string // P 字数字原文（G54.1 P 号用）
+	optional  bool   // 选跳块（行首 /），机床选跳开启时整块可能不执行
 }
 
 func parseBlock(line []byte) blockWords {
 	s := upperASCII(stripComments(bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})))
 	var w blockWords
+	if t := bytes.TrimSpace(s); len(t) > 0 && t[0] == '/' {
+		w.optional = true
+	}
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c < 'A' || c > 'Z' {
@@ -218,6 +220,10 @@ func parseBlock(line []byte) blockWords {
 				w.hMacro = true
 			} else {
 				w.h = val
+			}
+		case 'P':
+			if w.p == "" {
+				w.p = val
 			}
 		case 'X', 'Y', 'Z', 'A', 'B', 'C', 'U', 'V', 'W':
 			if strings.Trim(val, "+-.") != "" {
@@ -263,6 +269,9 @@ func (w blockWords) hasG(code string) bool {
 // 固定循环 G73/G74/G76/G81-G89（无轴字也会按上一位置重复钻孔）。
 // 单独的 G00/G01/G90/G54 不动轴，不算运动（B6）。
 func (w blockWords) motion() bool {
+	if w.hasG("4") {
+		return false // G04 暂停块的 X/P 是时间地址，不是轴运动（S7）
+	}
 	if w.axis {
 		return true
 	}
@@ -283,6 +292,10 @@ type modalState struct {
 }
 
 func (ms *modalState) apply(w blockWords) {
+	// 选跳块可能不执行，不能拿它保证模态（S3）
+	if w.optional {
+		return
+	}
 	for _, g := range w.g {
 		switch g {
 		case "54", "55", "56", "57", "58", "59":
@@ -298,6 +311,9 @@ func (ms *modalState) apply(w blockWords) {
 			if strings.HasPrefix(g, "54.") || strings.HasPrefix(g, "55.") || strings.HasPrefix(g, "56.") ||
 				strings.HasPrefix(g, "57.") || strings.HasPrefix(g, "58.") || strings.HasPrefix(g, "59.") {
 				ms.offset = "G" + g
+				if n, err := strconv.Atoi(w.p); err == nil {
+					ms.offset += " P" + strconv.Itoa(n) // G54.1 P1 与 P2 是不同坐标系（S1）
+				}
 			}
 			// G90.1/G91.1 是圆心方式，不改变距离方式，不记
 		}
@@ -1015,6 +1031,12 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 		}
 		w := parseBlock(line)
 		modal.apply(w)
+		if w.m06 {
+			return false, "原程序头里有换刀（M06），包装后会先换成别的刀再运动，刀号与刀补无法确认，不生成，请手工核对分段规则", nil
+		}
+		if call := findSubCall(line); call != "" {
+			return false, "原程序头里有 " + call + "（子程序调用/程序跳转），包装版里没有它调用的子程序，不生成包装版，请先展开子程序", nil
+		}
 		if reason := checkG43(w); reason != "" {
 			return false, "原程序头里" + reason, nil
 		}
@@ -1052,43 +1074,78 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 			return false, "段内有 " + call + "（子程序调用/程序跳转），包装版里没有它调用的子程序，不生成包装版，请先展开子程序", nil
 		}
 	}
-	// 顺序检查：换刀次数/刀号、同块运动、G43 对应、首次运动时机（A2/A4/A6/B6）
+	// 顺序检查：换刀次数/刀号（含分行 T）、同块运动、G43 对应、
+	// 首次定位前刀长补偿是否仍有效（A2/A4/A6/B6/M2/S2/S3/S4）
 	changes := 0
 	seenChange := false
-	everEffectiveG43 := false
+	compEffective := false // 当前刀长补偿是否挂着本把刀
+	compVerified := false  // 首个定位已确认补偿有效（之后退刀 G49 不再拦）
+	pendingTool := ""      // 分行选刀：M06 前最近的 T 字
+	pendingMacro := false
+	if !hasToolChange && !bodyHasG43 {
+		compEffective = true // 包装会在段首补换刀+G43
+	}
 	for _, line := range bodyLines {
 		w := parseBlock(line)
+		if w.tool != "" || w.toolMacro {
+			pendingTool, pendingMacro = w.tool, w.toolMacro
+		}
 		if w.m06 {
+			if w.optional {
+				return false, "换刀行是选跳块（行首 /），机床选跳开启时会跳过换刀，后续运动用的刀无法确认，不生成包装版", nil
+			}
 			changes++
 			if changes > 1 {
 				return false, "段内有多次换刀，不是单刀段，第二次换刀后刀长补偿无法确认，不生成包装版，请换分段规则重新分割", nil
 			}
-			if w.toolMacro {
-				return false, "换刀行是宏刀号，无法确认与段刀号 T" + toolDigits + " 一致，不生成包装版", nil
+			if pendingMacro {
+				return false, "换刀刀号是宏刀号，无法确认与段刀号 T" + toolDigits + " 一致，不生成包装版", nil
 			}
-			if w.tool != "" && w.tool != label {
-				return false, "换刀行刀号 " + w.tool + " 与段刀号 " + label + " 不一致，不生成包装版，请核对分段", nil
+			if pendingTool != "" && pendingTool != label {
+				return false, "换刀刀号 " + pendingTool + " 与段刀号 " + label + " 不一致，不生成包装版，请核对分段", nil
 			}
 			if w.motion() {
 				return false, "换刀行同块带运动指令，运动会在刀长补偿之前执行，不生成，请手工拆行核对", nil
 			}
 			seenChange = true
+			compEffective = !bodyHasG43 // 无 G43 时包装在换刀行后自动补
 		}
 		if w.hasG("43") {
+			if w.optional {
+				return false, "G43 刀长补偿行是选跳块（行首 /），机床选跳开启时会跳过补偿，后续定位刀长无法确认，不生成包装版", nil
+			}
 			if reason := checkG43(w); reason != "" {
 				return false, reason, nil
 			}
 			if hasToolChange && !seenChange {
 				return false, "段内 G43 在换刀之前，补偿挂的是上一把刀，换刀后运动的刀长无法确认，不生成，请手工核对顺序", nil
 			}
-			everEffectiveG43 = true
-		} else if w.motion() {
+			compEffective = true
+		}
+		if w.hasG("49") && !w.hasG("43") {
+			compEffective = false // G49 取消刀长补偿（M2/S4）
+		}
+		if w.hasH && !w.hasG("43") && compEffective && !compVerified {
+			// 独立 H 字改号：补偿挂的已不是本把刀（S4）
+			if w.hMacro {
+				return false, "段内独立 H 是宏变量，刀长补偿无法确认，不生成，请手工核对", nil
+			}
+			if hn, err := strconv.Atoi(w.h); err != nil || hn != toolNum {
+				return false, "段内 G43 之后又单独写了 H" + w.h + "，与刀号 T" + toolDigits + " 不一致，刀长补偿无法确认，不生成，请手工核对", nil
+			}
+		}
+		if w.motion() && !w.hasG("43") {
 			if hasToolChange && !seenChange {
 				return false, "段内运动在换刀之前，用的还是上一把刀，不生成包装版，请核对分段", nil
 			}
-			if bodyHasG43 && !everEffectiveG43 {
-				return false, "段内运动在 G43 刀长补偿之前，不生成，请手工核对顺序", nil
+			if !compVerified {
+				if !compEffective {
+					return false, "段内运动在 G43 刀长补偿生效之前（没挂，或挂上后被 G49 取消/改号），不生成，请手工核对顺序", nil
+				}
+				compVerified = true
 			}
+		} else if w.motion() && w.hasG("43") {
+			compVerified = true // G43 同块定位，补偿已确认
 		}
 	}
 	eol := "\r\n"

@@ -349,9 +349,17 @@ func findSubCall(line []byte) string {
 		if i > 0 && isLetter(code[i-1]) {
 			continue // 前面是字母的是别的词（如宏变量名），不算独立代码
 		}
-		if code[i] == 'M' && i+2 < len(code) && code[i+1] == '9' && code[i+2] == '8' &&
-			(i+3 >= len(code) || code[i+3] < '0' || code[i+3] > '9') {
-			return "M98"
+		if code[i] == 'M' {
+			// M98 / M098（固定三位 M 字）都是子程序调用，M980 不是（S5）
+			j := i + 1
+			for j < len(code) && code[j] >= '0' && code[j] <= '9' {
+				j++
+			}
+			if j > i+1 {
+				if n, err := strconv.Atoi(string(code[i+1 : j])); err == nil && n == 98 {
+					return "M98"
+				}
+			}
 		}
 		if bytes.HasPrefix(code[i:], []byte("GOTO")) {
 			return "GOTO"
@@ -380,82 +388,88 @@ func verifySourcesUnchanged(items []SegmentItem) error {
 	return nil
 }
 
-// checkModalConflict 多来源合并的模态冲突检查（A1）。
-// 先算每个来源程序头的末态模态，再按保存顺序（程序头已置顶）模拟有效模态：
-// 刀段首次运动时，若它没在运动前自己重设某组模态、而当前有效值与它来源
-// 程序头末态不一致，说明置顶的别的程序头把它带偏了，拒绝保存。
-// 没有来源程序头在列表里的刀段不查（模态由用户在机床上负责，与原行为一致）。
+// checkModalConflict 模态继承检查（A1/M1/S1/S6）。
+// 先按各来源原顺序模拟，记录每个刀段入口实际继承的模态（坐标系含
+// G54.1 P 号、单位、距离方式）；再按保存顺序模拟有效模态，刀段首个
+// 依赖工件坐标的运动时，若它没在运动前自己重设某组模态、而当前有效值
+// 与入口继承值不一致（升序/跨栏/异源头置顶带偏），拒绝保存。
+// G53 机床坐标块不依赖工件偏置，跳过该块继续查下一个运动（S6）。
+// 来源程序头不在保存列表里、而列表里又有别的程序头时，入口模态无法
+// 确定，刀段又没自重设的同样拒绝（missingHeader）。
 func checkModalConflict(items []SegmentItem) error {
-	headerModal := map[string]modalState{}
 	key := func(it SegmentItem) string { return it.SourcePath + "\x00" + it.SourceHash }
-	// 第一遍：各来源程序头末态
-	curHeader := -1
-	var curModal modalState
-	flushHeader := func() {
-		if curHeader >= 0 {
-			headerModal[key(items[curHeader])] = curModal
-		}
+	// 第一遍：按来源原顺序（Start 升序）算每个条目的入口模态
+	type entryInfo struct {
+		modal   modalState
+		unknown bool // 来源程序头不在列表里，入口模态无从确定
 	}
+	entries := make([]entryInfo, len(items))
+	bySource := map[string][]int{}
+	for i, it := range items {
+		bySource[key(it)] = append(bySource[key(it)], i)
+	}
+	// 先收集每条目的行块，避免反复读文件
+	blocks := make([][]blockWords, len(items))
 	err := forEachItemLine(items, func(line []byte, _ int64, itemIndex int) error {
-		if items[itemIndex].Label != "程序头" {
-			return nil
-		}
-		if itemIndex != curHeader {
-			flushHeader()
-			curHeader = itemIndex
-			curModal = modalState{}
-		}
-		curModal.apply(parseBlock(line))
+		blocks[itemIndex] = append(blocks[itemIndex], parseBlock(line))
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	flushHeader()
-	if len(headerModal) == 0 {
-		return nil
-	}
-	// 第二遍：按保存顺序模拟，刀段首次运动时核对
-	var cur modalState
-	curItem := -1
-	prevItem := -1
-	var itemSet modalState // 本段运动前自己设过的模态
-	checked := false
-	return forEachItemLine(items, func(line []byte, _ int64, itemIndex int) error {
-		it := items[itemIndex]
-		if itemIndex != curItem {
-			prevItem = curItem
-			curItem = itemIndex
-			itemSet = modalState{}
-			checked = false
-		}
-		w := parseBlock(line)
-		cur.apply(w)
-		itemSet.apply(w)
-		if it.Label == "程序头" || it.HasHeader || checked || !w.motion() {
-			return nil
-		}
-		checked = true
-		// 前一段是同来源刀段时，模态顺延是原程序的正常 carryover，不查；
-		// 只查被置顶的异源程序头或异源刀段带偏的情形。
-		if prevItem >= 0 && items[prevItem].Label != "程序头" && key(items[prevItem]) == key(it) {
-			return nil
-		}
-		expected, ok := headerModal[key(it)]
-		if !ok {
-			return nil
-		}
-		for _, g := range []struct{ name, want, got, self string }{
-			{"坐标系", expected.offset, cur.offset, itemSet.offset},
-			{"单位", expected.unit, cur.unit, itemSet.unit},
-			{"距离方式", expected.dist, cur.dist, itemSet.dist},
-		} {
-			if g.want != "" && g.self == "" && g.got != g.want {
-				return fmt.Errorf("不同来源的程序头模态冲突：%s 的刀段 %s 原本在%s %s 下加工，但合并保存后它首次运动前有效%s变成了 %s（被置顶的别的程序头带偏），有撞机风险，已停止保存。\n请把两个程序分开保存，或在该刀段运动前手工重设%s后重新拖入。", filepath.Base(it.SourcePath), it.Label, g.name, g.want, g.name, g.got, g.name)
+	anyHeader := false
+	for _, idxs := range bySource {
+		sort.Slice(idxs, func(a, b int) bool { return items[idxs[a]].Start < items[idxs[b]].Start })
+		var cur modalState
+		seenHeader := false
+		for _, idx := range idxs {
+			it := items[idx]
+			if it.Label == "程序头" || it.HasHeader {
+				seenHeader = true
+				anyHeader = true
+			}
+			entries[idx] = entryInfo{modal: cur, unknown: !seenHeader && !it.HasHeader}
+			for _, w := range blocks[idx] {
+				cur.apply(w)
 			}
 		}
-		return nil
-	})
+	}
+	// 第二遍：按保存顺序模拟，刀段首个依赖运动时核对入口模态
+	var cur modalState
+	for idx, it := range items {
+		var itemSet modalState
+		checked := it.Label == "程序头" || it.HasHeader
+		for _, w := range blocks[idx] {
+			cur.apply(w)
+			itemSet.apply(w)
+			if checked || !w.motion() || w.hasG("53") {
+				continue // G53 机床坐标运动不依赖工件偏置（S6）
+			}
+			checked = true
+			entry := entries[idx]
+			if entry.unknown {
+				// 只有别的程序头真的设了模态、而本段没自重设时才可能被带偏；
+				// 全程没人设模态的旧程序保持原行为不误拦。
+				biased := (cur.offset != "" && itemSet.offset == "") ||
+					(cur.unit != "" && itemSet.unit == "") ||
+					(cur.dist != "" && itemSet.dist == "")
+				if anyHeader && biased {
+					return fmt.Errorf("模态无法确定：%s 的刀段 %s 的原程序头不在保存列表里，它原本继承的坐标系/单位/距离方式无从确认，而保存文件里有别的程序头，首次运动可能用错模态，有撞机风险，已停止保存。\n请把它的原程序头一起放进同一栏，或在该刀段运动前手工重设模态后重新拖入。", filepath.Base(it.SourcePath), it.Label)
+				}
+				continue
+			}
+			for _, g := range []struct{ name, want, got, self string }{
+				{"坐标系", entry.modal.offset, cur.offset, itemSet.offset},
+				{"单位", entry.modal.unit, cur.unit, itemSet.unit},
+				{"距离方式", entry.modal.dist, cur.dist, itemSet.dist},
+			} {
+				if g.want != "" && g.self == "" && g.got != g.want {
+					return fmt.Errorf("程序头模态冲突：%s 的刀段 %s 原本在%s %s 下加工，但按现在的顺序保存后它首次运动前有效%s变成了 %s，有撞机风险，已停止保存。\n请恢复原顺序，或在该刀段运动前手工重设%s后重新拖入。", filepath.Base(it.SourcePath), it.Label, g.name, g.want, g.name, g.got, g.name)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // WriteSegments 按条目顺序拼接字节区间成新文件，并做程序结束处理：
