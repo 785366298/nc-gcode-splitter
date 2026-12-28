@@ -172,6 +172,7 @@ type blockWords struct {
 	h         string // H 后数字原文；宏/缺失时为空
 	hMacro    bool
 	axis      bool   // 有带值的轴字 X/Y/Z/A/B/C/U/V/W
+	zAxis     bool   // 有带值的 Z 字（刀长核对时点用）
 	p         string // P 字数字原文（G54.1 P 号用）
 	optional  bool   // 选跳块（行首 /），机床选跳开启时整块可能不执行
 }
@@ -228,6 +229,9 @@ func parseBlock(line []byte) blockWords {
 		case 'X', 'Y', 'Z', 'A', 'B', 'C', 'U', 'V', 'W':
 			if strings.Trim(val, "+-.") != "" {
 				w.axis = true
+				if c == 'Z' {
+					w.zAxis = true
+				}
 			}
 		}
 	}
@@ -857,6 +861,20 @@ func Split(opts Options) (*Result, error) {
 	if opts.WrapSafe {
 		wrapDir := filepath.Join(opts.OutputDir, baseNameNoExt(opts.InputPath)+"_可上机")
 		headerEnd := bounds[0].start
+		// 按原顺序模拟各段入口偏置（前刀留给后刀的坐标系，M3）：
+		// 分段文件按顺序拼回即原件，从分段文件读不碰可能已变化的源路径。
+		entryOffsets := make([]string, len(segs))
+		{
+			var ms modalState
+			for i := range segs {
+				entryOffsets[i] = ms.offset
+				if b, err := os.ReadFile(filepath.Join(outFolder, names[i])); err == nil {
+					for _, line := range bytes.SplitAfter(b, []byte("\n")) {
+						ms.apply(parseBlock(line))
+					}
+				}
+			}
+		}
 		for i, sg := range segs {
 			if sg.label == "程序头" {
 				continue
@@ -878,7 +896,7 @@ func Split(opts Options) (*Result, error) {
 			// 程序头在第一段文件开头，刀段在自己分段文件里（并入模式带偏移）。
 			headerFile := filepath.Join(outFolder, names[0])
 			bodyFile := filepath.Join(outFolder, names[i])
-			generated, reason, err := writeWrappedSegmentFiles(headerFile, 0, headerEnd, bodyFile, sg.rawStart-sg.start, sg.end-sg.start, sg.label, sg.seq, names[i], outPath)
+			generated, reason, err := writeWrappedSegmentFiles(headerFile, 0, headerEnd, bodyFile, sg.rawStart-sg.start, sg.end-sg.start, sg.label, sg.seq, names[i], outPath, entryOffsets[i])
 			switch {
 			case err != nil:
 				opts.logf("包装版 %s 没生成（原分段不受影响）：%v", wrapName, err)
@@ -954,7 +972,24 @@ var (
 
 // writeWrappedSegment 生成单刀可上机包装版（程序头和刀段在同一文件里）。
 func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int64, label string, seq int, segName, outPath string) (bool, string, error) {
-	return writeWrappedSegmentFiles(srcPath, headerStart, headerEnd, srcPath, start, end, label, seq, segName, outPath)
+	// 入口偏置从完整原件前缀模拟（前刀留给本刀的坐标系，M3）
+	entry := ""
+	if f, err := os.Open(srcPath); err == nil {
+		var ms modalState
+		r := bufio.NewReaderSize(io.NewSectionReader(f, 0, start), 256*1024)
+		for {
+			line, rerr := r.ReadBytes('\n')
+			if len(line) > 0 {
+				ms.apply(parseBlock(line))
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		f.Close()
+		entry = ms.offset
+	}
+	return writeWrappedSegmentFiles(srcPath, headerStart, headerEnd, srcPath, start, end, label, seq, segName, outPath, entry)
 }
 
 // writeWrappedSegmentFiles 同上，但程序头和刀段分别从两个文件读
@@ -965,7 +1000,7 @@ func writeWrappedSegment(srcPath string, headerStart, headerEnd, start, end int6
 // 段内 % 行和纯 O 程序号行（含注释的 O 号行）剔除，全文件只有头尾两个 %；
 // G43 缺失时补在换刀行之后；段首没换刀指令就补 T<刀号> M06；没刀号不生成。
 // 插入行全 ASCII，避免 GBK 源文件乱码。只写新文件，不动原分段。
-func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, bodyPath string, start, end int64, label string, seq int, segName, outPath string) (bool, string, error) {
+func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, bodyPath string, start, end int64, label string, seq int, segName, outPath string, entryOffset string) (bool, string, error) {
 	m := reToolNum.FindStringSubmatch(label)
 	if m == nil {
 		return false, "这一段没有明确刀号（" + label + "），为安全不生成包装版", nil
@@ -1022,6 +1057,7 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 	// 程序头去 BOM/%/O 号，按执行顺序跟踪模态末态（A5）
 	var keptHeader [][]byte
 	var modal modalState
+	headerTool, headerToolMacro, headerToolOptional := "", false, false
 	for i, line := range headerLines {
 		if i == 0 {
 			line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
@@ -1031,6 +1067,9 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 		}
 		w := parseBlock(line)
 		modal.apply(w)
+		if w.tool != "" || w.toolMacro {
+			headerTool, headerToolMacro, headerToolOptional = w.tool, w.toolMacro, w.optional
+		}
 		if w.m06 {
 			return false, "原程序头里有换刀（M06），包装后会先换成别的刀再运动，刀号与刀补无法确认，不生成，请手工核对分段规则", nil
 		}
@@ -1055,6 +1094,26 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 	if seq > 999 {
 		return false, "段号超过 999，包装程序号 O9xxx 会与前面重号，不生成，请分批处理", nil
 	}
+	// M3：本刀实际继承的偏置与复制的程序头不一致、且本刀首次运动前
+	// 没自己重设偏置时，包装会用错坐标系，只拒绝这一份并点明差异。
+	if entryOffset != "" && entryOffset != modal.offset {
+		selfSet := false
+		for _, line := range bodyLines {
+			w := parseBlock(line)
+			var ms modalState
+			ms.apply(w)
+			if ms.offset != "" {
+				selfSet = true
+				break
+			}
+			if w.motion() {
+				break
+			}
+		}
+		if !selfSet {
+			return false, "这一刀在原程序里继承的是坐标系 " + entryOffset + "（前刀留下的），包装复制的程序头是 " + modal.offset + "，本刀又没自己重设坐标系，包装后会用错工位，不生成这一份，请在该刀运动前手工重设坐标系后重新分割", nil
+		}
+	}
 	// 预扫：段内有没有换刀、有没有 G43、M99/M98/GOTO
 	hasToolChange, bodyHasG43 := false, false
 	for _, line := range bodyLines {
@@ -1066,7 +1125,7 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 			bodyHasG43 = true
 		}
 		for _, p := range findProgramEnd(line) {
-			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
+			if n, err := strconv.Atoi(string(line[p.pos+1 : p.pos+p.len])); err == nil && n == 99 { // M99/M099
 				return false, "段内有 M99（子程序返回），改成 M01 会让子程序体顺延执行，不生成包装版", nil
 			}
 		}
@@ -1078,17 +1137,33 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 	// 首次定位前刀长补偿是否仍有效（A2/A4/A6/B6/M2/S2/S3/S4）
 	changes := 0
 	seenChange := false
-	compEffective := false // 当前刀长补偿是否挂着本把刀
-	compVerified := false  // 首个定位已确认补偿有效（之后退刀 G49 不再拦）
-	pendingTool := ""      // 分行选刀：M06 前最近的 T 字
-	pendingMacro := false
+	compEffective := false    // 当前刀长补偿是否挂着本把刀
+	compVerified := false     // 首个定位已确认补偿有效（之后退刀 G49 不再拦）
+	pendingTool := headerTool // 分行选刀：M06 前最近的 T 字（含程序头里的预选）
+	pendingMacro := headerToolMacro
+	pendingOptional := headerToolOptional
+	distState := modal.dist // 正文距离方式跟踪（选跳恢复 G90 不算数，S3）
+	optionalRestore := false
 	if !hasToolChange && !bodyHasG43 {
 		compEffective = true // 包装会在段首补换刀+G43
 	}
 	for _, line := range bodyLines {
 		w := parseBlock(line)
 		if w.tool != "" || w.toolMacro {
-			pendingTool, pendingMacro = w.tool, w.toolMacro
+			pendingTool, pendingMacro, pendingOptional = w.tool, w.toolMacro, w.optional
+		}
+		if w.hasG("91") && !w.optional {
+			distState = "G91"
+		}
+		if w.hasG("90") {
+			if w.optional {
+				if distState == "G91" {
+					optionalRestore = true
+				}
+			} else {
+				distState = "G90"
+				optionalRestore = false
+			}
 		}
 		if w.m06 {
 			if w.optional {
@@ -1098,8 +1173,14 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 			if changes > 1 {
 				return false, "段内有多次换刀，不是单刀段，第二次换刀后刀长补偿无法确认，不生成包装版，请换分段规则重新分割", nil
 			}
+			if pendingOptional {
+				return false, "选刀行是选跳块（行首 /），机床选跳开启时会跳过选刀，实际刀号无法确认，不生成包装版", nil
+			}
 			if pendingMacro {
 				return false, "换刀刀号是宏刀号，无法确认与段刀号 T" + toolDigits + " 一致，不生成包装版", nil
+			}
+			if pendingTool == "" {
+				return false, "换刀行前没有选刀 T 字（预选留在上一段），独立包装时实际刀号无法确认，不生成包装版", nil
 			}
 			if pendingTool != "" && pendingTool != label {
 				return false, "换刀刀号 " + pendingTool + " 与段刀号 " + label + " 不一致，不生成包装版，请核对分段", nil
@@ -1134,18 +1215,26 @@ func writeWrappedSegmentFiles(headerPath string, headerStart, headerEnd int64, b
 				return false, "段内 G43 之后又单独写了 H" + w.h + "，与刀号 T" + toolDigits + " 不一致，刀长补偿无法确认，不生成，请手工核对", nil
 			}
 		}
-		if w.motion() && !w.hasG("43") {
+		if w.motion() {
 			if hasToolChange && !seenChange {
 				return false, "段内运动在换刀之前，用的还是上一把刀，不生成包装版，请核对分段", nil
 			}
-			if !compVerified {
+			// 回零 G28 / 机床坐标 G53 不依赖刀长和工件偏置，不能提前结束核对（M2）
+			workpiece := !w.hasG("28") && !w.hasG("53")
+			if workpiece && optionalRestore && distState == "G91" {
+				return false, "段内恢复 G90 的行是选跳块（行首 /），机床选跳开启时定位仍按 G91 增量执行，无法确认，不生成包装版", nil
+			}
+			if workpiece && !compVerified {
 				if !compEffective {
 					return false, "段内运动在 G43 刀长补偿生效之前（没挂，或挂上后被 G49 取消/改号），不生成，请手工核对顺序", nil
 				}
-				compVerified = true
+				// 核对延续到首次需要刀长的工件 Z 定位或钻孔循环（M2/S4）
+				if w.zAxis || w.hasG("73") || w.hasG("74") || w.hasG("76") ||
+					w.hasG("81") || w.hasG("82") || w.hasG("83") || w.hasG("84") ||
+					w.hasG("85") || w.hasG("86") || w.hasG("87") || w.hasG("88") || w.hasG("89") {
+					compVerified = true
+				}
 			}
-		} else if w.motion() && w.hasG("43") {
-			compVerified = true // G43 同块定位，补偿已确认
 		}
 	}
 	eol := "\r\n"

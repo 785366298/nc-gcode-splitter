@@ -209,16 +209,17 @@ func findProgramEnd(line []byte) []progEnd {
 			return pos
 		case 'M', 'm':
 			if i == 0 || !isLetter(line[i-1]) {
-				if i+2 < len(line) && ((line[i+1] == '3' && line[i+2] == '0') || (line[i+1] == '0' && line[i+2] == '2') || (line[i+1] == '9' && line[i+2] == '9')) &&
-					(i+3 >= len(line) || line[i+3] < '0' || line[i+3] > '9') {
-					pos = append(pos, progEnd{i, 3})
-					i += 2
-					continue
+				// 完整 M 字数值判定：M2/M02/M30/M99/M099 都是结束码，M990 不是
+				j := i + 1
+				for j < len(line) && line[j] >= '0' && line[j] <= '9' {
+					j++
 				}
-				if i+1 < len(line) && line[i+1] == '2' &&
-					(i+2 >= len(line) || line[i+2] < '0' || line[i+2] > '9') {
-					pos = append(pos, progEnd{i, 2})
-					i++
+				if j > i+1 {
+					if n, err := strconv.Atoi(string(line[i+1 : j])); err == nil && (n == 2 || n == 30 || n == 99) {
+						pos = append(pos, progEnd{i, j - i})
+						i = j - 1
+						continue
+					}
 				}
 			}
 		}
@@ -420,6 +421,25 @@ func checkModalConflict(items []SegmentItem) error {
 	anyHeader := false
 	for _, idxs := range bySource {
 		sort.Slice(idxs, func(a, b int) bool { return items[idxs[a]].Start < items[idxs[b]].Start })
+		// 入口模态从完整原件前缀模拟：移走设偏置的前刀后，后刀入口
+		// 仍是真值，不会因前序条目不在列表里而算错（M1）。
+		prefixModal := map[int64]modalState{}
+		src := items[idxs[0]]
+		if src.SourceHash != "" {
+			if b, err := os.ReadFile(src.SourcePath); err == nil {
+				h := sha256.Sum256(b)
+				if hex.EncodeToString(h[:]) == src.SourceHash {
+					var ms modalState
+					off := int64(0)
+					for _, line := range bytes.SplitAfter(b, []byte("\n")) {
+						prefixModal[off] = ms
+						ms.apply(parseBlock(line))
+						off += int64(len(line))
+					}
+					prefixModal[off] = ms
+				}
+			}
+		}
 		var cur modalState
 		seenHeader := false
 		for _, idx := range idxs {
@@ -428,7 +448,11 @@ func checkModalConflict(items []SegmentItem) error {
 				seenHeader = true
 				anyHeader = true
 			}
-			entries[idx] = entryInfo{modal: cur, unknown: !seenHeader && !it.HasHeader}
+			if pm, ok := prefixModal[it.Start]; ok {
+				entries[idx] = entryInfo{modal: pm}
+			} else {
+				entries[idx] = entryInfo{modal: cur, unknown: !seenHeader && !it.HasHeader}
+			}
 			for _, w := range blocks[idx] {
 				cur.apply(w)
 			}
@@ -442,8 +466,23 @@ func checkModalConflict(items []SegmentItem) error {
 		for _, w := range blocks[idx] {
 			cur.apply(w)
 			itemSet.apply(w)
-			if checked || !w.motion() || w.hasG("53") {
-				continue // G53 机床坐标运动不依赖工件偏置（S6）
+			if checked || !w.motion() {
+				continue
+			}
+			if w.hasG("53") {
+				// G53 机床坐标运动只免工件偏置比较，距离方式/单位仍要核对（S6）
+				entry := entries[idx]
+				if !entry.unknown {
+					for _, g := range []struct{ name, want, got, self string }{
+						{"单位", entry.modal.unit, cur.unit, itemSet.unit},
+						{"距离方式", entry.modal.dist, cur.dist, itemSet.dist},
+					} {
+						if g.want != "" && g.self == "" && g.got != "" && g.got != g.want {
+							return fmt.Errorf("程序头模态冲突：%s 的刀段 %s 原本在%s %s 下加工，但按现在的顺序保存后它机床坐标运动前有效%s变成了 %s，有撞机风险，已停止保存。\n请恢复原顺序，或在该刀段运动前手工重设%s后重新拖入。", filepath.Base(it.SourcePath), it.Label, g.name, g.want, g.name, g.got, g.name)
+						}
+					}
+				}
+				continue
 			}
 			checked = true
 			entry := entries[idx]
@@ -463,7 +502,7 @@ func checkModalConflict(items []SegmentItem) error {
 				{"单位", entry.modal.unit, cur.unit, itemSet.unit},
 				{"距离方式", entry.modal.dist, cur.dist, itemSet.dist},
 			} {
-				if g.want != "" && g.self == "" && g.got != g.want {
+				if g.want != "" && g.self == "" && g.got != "" && g.got != g.want {
 					return fmt.Errorf("程序头模态冲突：%s 的刀段 %s 原本在%s %s 下加工，但按现在的顺序保存后它首次运动前有效%s变成了 %s，有撞机风险，已停止保存。\n请恢复原顺序，或在该刀段运动前手工重设%s后重新拖入。", filepath.Base(it.SourcePath), it.Label, g.name, g.want, g.name, g.got, g.name)
 				}
 			}
@@ -569,7 +608,7 @@ func WriteSegments(items []SegmentItem, outPath string) error {
 			sawCode = true
 		}
 		for _, p := range findProgramEnd(line) {
-			if strings.EqualFold(string(line[p.pos:p.pos+p.len]), "M99") {
+			if n, err := strconv.Atoi(string(line[p.pos+1 : p.pos+p.len])); err == nil && n == 99 { // M99/M099
 				sawM99 = true // 词边界判定，M990/M991 不误判
 			}
 		}
